@@ -32,25 +32,76 @@ const UNQUOTED_SENSITIVE_FIELD_RE = new RegExp(
 );
 const AUTH_SCHEME_PREFIX_RE = /^[A-Za-z0-9._-]+\s+/;
 const BASIC_AUTH_VALUE_RE = /^basic\s+([A-Za-z0-9+/=]{4,})$/i;
-const SENSITIVE_HEADER_NAME_RE = /(?:auth|key|token|secret|cookie)/i;
+const SENSITIVE_HEADER_NAME_RE = /(?:auth|key|token|secret|cookie|session|cred(?:ential)?|pass(?:word|wd)?|sig(?:nature)?)/i;
+const INTERNAL_NON_SECRET_HEADER_RE =
+  /^x-(?:claude-code-session-id|cindy-(?:pi-)?session-id|cindy-native-bridge-session|cindy-auth-realm)$/i;
+const COOKIE_HEADER_NAME_RE = /cookie/i;
+const NON_SECRET_PARAM_NAME_RE =
+  /^(?:path|domain|expires|max-age|samesite|priority|partitioned|httponly|secure|realm|qop|algorithm|signedheaders|charset|version)$/i;
+
+function unquoteParamValue(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function extractCompositeHeaderValues(headerName: string, headerValue: string): string[] {
+  const values = [headerValue];
+  const isCookie = COOKIE_HEADER_NAME_RE.test(headerName);
+  const body = isCookie ? headerValue : headerValue.replace(AUTH_SCHEME_PREFIX_RE, '');
+  const parts = isCookie ? body.split(';') : body.split(/[;,]/);
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    if (eqIdx < 0) {
+      if (isCookie && !NON_SECRET_PARAM_NAME_RE.test(part)) {
+        values.push(unquoteParamValue(part));
+      }
+      continue;
+    }
+    const paramName = part.slice(0, eqIdx).trim();
+    if (NON_SECRET_PARAM_NAME_RE.test(paramName)) continue;
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!rawVal) continue;
+    values.push(rawVal);
+    const unquoted = unquoteParamValue(rawVal);
+    if (unquoted && unquoted !== rawVal) values.push(unquoted);
+  }
+  return values;
+}
 
 function extractHeaderSecrets(headers: Readonly<Record<string, string | undefined>> | undefined): string[] {
   if (!headers) return [];
   const values: string[] = [];
   for (const [name, value] of Object.entries(headers)) {
-    if (typeof value === 'string' && value.trim() && SENSITIVE_HEADER_NAME_RE.test(name)) {
-      values.push(value);
+    if (
+      typeof value === 'string' &&
+      value.trim() &&
+      !INTERNAL_NON_SECRET_HEADER_RE.test(name) &&
+      SENSITIVE_HEADER_NAME_RE.test(name)
+    ) {
+      values.push(...extractCompositeHeaderValues(name, value));
     }
   }
   return values;
 }
 
-function extractUrlSecrets(baseUrl: string | undefined): string[] {
-  if (!baseUrl) return [];
+function extractUrlSecrets(rawUrl: string | undefined): string[] {
+  if (!rawUrl) return [];
   try {
-    const parsed = new URL(baseUrl);
+    const parsed = new URL(rawUrl, 'http://localhost');
     const values: string[] = [];
-    if (parsed.password) values.push(parsed.password);
+    if (parsed.password) {
+      values.push(parsed.password);
+    } else if (parsed.username) {
+      values.push(parsed.username);
+    }
     for (const [k, v] of parsed.searchParams.entries()) {
       if (v && SENSITIVE_HEADER_NAME_RE.test(k)) values.push(v);
     }
@@ -63,7 +114,7 @@ function extractUrlSecrets(baseUrl: string | undefined): string[] {
 function collectSecretVariants(rawValues: readonly (string | null | undefined)[] | undefined): string[] {
   if (!rawValues || rawValues.length === 0) return [];
   const set = new Set<string>();
-  const add = (value: string | undefined) => {
+  const addForms = (value: string | undefined) => {
     const trimmed = value?.trim();
     if (!trimmed || trimmed.length < 4) return;
     set.add(trimmed);
@@ -72,6 +123,16 @@ function collectSecretVariants(rawValues: readonly (string | null | undefined)[]
     try {
       const uriEncoded = encodeURIComponent(trimmed);
       if (uriEncoded.length >= 4) set.add(uriEncoded);
+    } catch {
+    }
+  };
+  const add = (value: string | undefined) => {
+    const trimmed = value?.trim();
+    if (!trimmed || trimmed.length < 4) return;
+    addForms(trimmed);
+    try {
+      const uriDecoded = decodeURIComponent(trimmed);
+      if (uriDecoded !== trimmed) addForms(uriDecoded);
     } catch {
     }
   };
@@ -88,7 +149,14 @@ function collectSecretVariants(rawValues: readonly (string | null | undefined)[]
         const decoded = Buffer.from(basicMatch[1], 'base64').toString('utf8');
         add(decoded);
         const colonIdx = decoded.indexOf(':');
-        if (colonIdx >= 0) add(decoded.slice(colonIdx + 1));
+        if (colonIdx >= 0) {
+          const password = decoded.slice(colonIdx + 1);
+          if (password) {
+            add(password);
+          } else if (colonIdx > 0) {
+            add(decoded.slice(0, colonIdx));
+          }
+        }
       } catch {
       }
     }
@@ -234,6 +302,7 @@ export function reportProviderUpstreamError(params: {
   providerName?: string;
   sessionId?: string;
   upstreamBase?: string;
+  requestUrl?: string;
   outboundHeaders?: Readonly<Record<string, string | undefined>>;
   outboundSecrets?: readonly (string | null | undefined)[];
   status: number;
@@ -251,6 +320,7 @@ export function reportProviderUpstreamError(params: {
     ...extractHeaderSecrets(params.outboundHeaders),
     ...(params.outboundSecrets ?? []),
     ...extractUrlSecrets(params.upstreamBase),
+    ...extractUrlSecrets(params.requestUrl),
   ];
   const event: ProviderUpstreamErrorEvent = {
     agent: params.agent,
@@ -387,6 +457,7 @@ export function createProviderUpstreamErrorObserver(
           ...extractHeaderSecrets(ctx.outboundHeaders),
           ...extractHeaderSecrets(ctx.requestHeaders),
           ...extractUrlSecrets(ctx.upstreamBase),
+          ...extractUrlSecrets(ctx.url),
         ];
         const event: ProviderUpstreamErrorEvent = {
           agent: opts.agent,

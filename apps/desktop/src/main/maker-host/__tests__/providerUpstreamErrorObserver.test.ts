@@ -533,6 +533,61 @@ describe('createProviderUpstreamErrorObserver', () => {
     );
     expect(logged).toHaveLength(5);
     expect(String(logged[4]?.ctx?.detail ?? '')).not.toContain('super-basic-pass-999');
+
+    t += 31_000;
+    const userOnlyBasicHeader = `Basic ${Buffer.from('opaque-basic-user-key-777:').toString('base64')}`;
+    drive(
+      observer,
+      ctx({
+        status: 403,
+        reqId: 65,
+        url: '/v1beta/models/gemini:generateContent?key=opaque-query-key-888',
+        outboundHeaders: {
+          Cookie: 'sid=opaque-session-123456; csrf="quoted-csrf-789"; enc=opaque%2Btok%2F999',
+          authorization: userOnlyBasicHeader,
+        },
+      }),
+      Buffer.from(
+        'Gateway rejected session opaque-session-123456, csrf quoted-csrf-789, decoded opaque+tok/999, query opaque-query-key-888, basic opaque-basic-user-key-777',
+      ),
+    );
+    expect(logged).toHaveLength(6);
+    const cookieLogDetail = String(logged[5]?.ctx?.detail ?? '');
+    expect(cookieLogDetail).not.toContain('opaque-session-123456');
+    expect(cookieLogDetail).not.toContain('quoted-csrf-789');
+    expect(cookieLogDetail).not.toContain('opaque+tok/999');
+    expect(cookieLogDetail).not.toContain('opaque-query-key-888');
+    expect(cookieLogDetail).not.toContain('opaque-basic-user-key-777');
+    expect(cookieLogDetail).toContain('Gateway rejected session <redacted>');
+    expect(String(events[5]?.detail ?? '')).not.toContain('opaque-session-123456');
+
+    t += 31_000;
+    drive(
+      observer,
+      ctx({
+        status: 403,
+        reqId: 66,
+        requestHeaders: {
+          'x-claude-code-session-id': 'sdk-session-visible',
+          'x-cindy-pi-session-id': 'pi-session-visible',
+          'x-cindy-pi-session-token': 'opaque-pi-token-111',
+          'x-cindy-proxy-token': 'opaque-proxy-token-222',
+        },
+        outboundHeaders: {
+          'x-cindy-api-key': 'opaque-cindy-key-333',
+        },
+      }),
+      Buffer.from(
+        'sdk-session-visible pi-session-visible rejected opaque-pi-token-111 opaque-proxy-token-222 opaque-cindy-key-333',
+      ),
+    );
+    expect(logged).toHaveLength(7);
+    const cindyHeaderDetail = String(logged[6]?.ctx?.detail ?? '');
+    expect(cindyHeaderDetail).toContain('sdk-session-visible');
+    expect(cindyHeaderDetail).toContain('pi-session-visible');
+    expect(cindyHeaderDetail).not.toContain('opaque-pi-token-111');
+    expect(cindyHeaderDetail).not.toContain('opaque-proxy-token-222');
+    expect(cindyHeaderDetail).not.toContain('opaque-cindy-key-333');
   });
 });
 
@@ -730,5 +785,57 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
     expect(String(logged[2]?.ctx?.detail ?? '')).not.toContain('refreshed-oauth-token-888');
     expect(String(logged[2]?.ctx?.detail ?? '')).not.toContain('BRIDGE_HEADER_OVERRI');
     expect(String(events[3]?.detail ?? '')).not.toContain('BRIDGE_HEADER_OVERRI');
+
+    t += 31_000;
+    reportProviderUpstreamError({
+      agent: 'codex',
+      providerId: 'bridge-provider',
+      providerName: 'Command Code',
+      sessionId: 'codex-session',
+      outboundHeaders: {
+        Cookie: 'sid=opaque-bridge-session-123456; csrf="bridge-csrf-789"',
+        Authorization: 'Digest username="u", response="opaque-digest-999", realm="gateway"',
+      },
+      status: 403,
+      bodyText: 'Gateway rejected session opaque-bridge-session-123456 with csrf bridge-csrf-789 and digest opaque-digest-999',
+      now: () => t,
+      logger: {
+        warn: (message: string, context?: Record<string, unknown>) => {
+          logged.push({ message, ctx: context });
+        },
+      },
+    });
+    expect(logged).toHaveLength(4);
+    const bridgeCookieDetail = String(logged[3]?.ctx?.detail ?? '');
+    expect(bridgeCookieDetail).not.toContain('opaque-bridge-session-123456');
+    expect(bridgeCookieDetail).not.toContain('bridge-csrf-789');
+    expect(bridgeCookieDetail).not.toContain('opaque-digest-999');
+    expect(bridgeCookieDetail).toContain('Gateway rejected session <redacted>');
+    expect(String(events[4]?.detail ?? '')).not.toContain('opaque-bridge-session-123456');
+
+    t += 31_000;
+    reportProviderUpstreamError({
+      agent: 'codex',
+      providerId: 'bridge-provider',
+      providerName: 'Command Code',
+      sessionId: 'codex-session',
+      upstreamBase: 'https://relay.example.com',
+      requestUrl: '/v1/chat/completions?key=opaque-bridge-query-777',
+      outboundHeaders: {
+        'x-cindy-proxy-token': 'opaque-bridge-proxy-888',
+      },
+      status: 400,
+      bodyText: 'Gateway rejected opaque-bridge-query-777 and opaque-bridge-proxy-888',
+      now: () => t,
+      logger: {
+        warn: (message: string, context?: Record<string, unknown>) => {
+          logged.push({ message, ctx: context });
+        },
+      },
+    });
+    expect(logged).toHaveLength(5);
+    const bridgeQueryDetail = String(logged[4]?.ctx?.detail ?? '');
+    expect(bridgeQueryDetail).not.toContain('opaque-bridge-query-777');
+    expect(bridgeQueryDetail).not.toContain('opaque-bridge-proxy-888');
   });
 });
