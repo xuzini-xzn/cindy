@@ -19,11 +19,96 @@ type UpstreamErrorLogger = Pick<Logger, 'warn'>;
 
 const defaultLog = createMakerLogger('provider-upstream-error');
 const UPSTREAM_ERROR_DETAIL_MAX_CHARS = 512;
+const SENSITIVE_FIELD_NAMES =
+  '(?:authorization|proxy-authorization|www-authenticate|x-api-key|x-goog-api-key|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|id[-_ ]?token|proxy[-_ ]?token|client[-_ ]?secret|set-cookie|cookie|secret|password|passwd|token|credential)';
+const PROSE_MODIFIER = '(?:\\s{1,4}(?:provided|received|given|supplied|used|value))?';
+const QUOTED_SENSITIVE_FIELD_RE = new RegExp(
+  `(\\b${SENSITIVE_FIELD_NAMES}\\b${PROSE_MODIFIER}(?:\\\\{0,8}["'])?\\s{0,8}[:=]\\s{0,8}\\\\{0,8}["'])(?:(?!\\\\{0,8}["'\\r\\n]).)*`,
+  'gi',
+);
+const UNQUOTED_SENSITIVE_FIELD_RE = new RegExp(
+  `(\\b${SENSITIVE_FIELD_NAMES}\\b${PROSE_MODIFIER}\\s{0,8}[:=]\\s{0,8})(?:(?:bearer|basic|token|apikey)\\s+)?[^\\s"',}\\]\\\\]+`,
+  'gi',
+);
+const AUTH_SCHEME_PREFIX_RE = /^[A-Za-z0-9._-]+\s+/;
+const BASIC_AUTH_VALUE_RE = /^basic\s+([A-Za-z0-9+/=]{4,})$/i;
+const SENSITIVE_HEADER_NAME_RE = /(?:auth|key|token|secret|cookie)/i;
 
-function sanitizeUpstreamErrorDetail(detail: string | undefined): string | undefined {
-  if (!detail) return undefined;
-  return redactSensitiveText(detail)
-    .replace(/(authorization|x-api-key|x-goog-api-key)(["'\s:=]+)(?:(?:bearer|basic|token|apikey)\s+)?[^\s"',}]+/gi, '$1$2<redacted>')
+function extractHeaderSecrets(headers: Readonly<Record<string, string | undefined>> | undefined): string[] {
+  if (!headers) return [];
+  const values: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (typeof value === 'string' && value.trim() && SENSITIVE_HEADER_NAME_RE.test(name)) {
+      values.push(value);
+    }
+  }
+  return values;
+}
+
+function extractUrlSecrets(baseUrl: string | undefined): string[] {
+  if (!baseUrl) return [];
+  try {
+    const parsed = new URL(baseUrl);
+    const values: string[] = [];
+    if (parsed.password) values.push(parsed.password);
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (v && SENSITIVE_HEADER_NAME_RE.test(k)) values.push(v);
+    }
+    return values;
+  } catch {
+    return [];
+  }
+}
+
+function collectSecretVariants(rawValues: readonly (string | null | undefined)[] | undefined): string[] {
+  if (!rawValues || rawValues.length === 0) return [];
+  const set = new Set<string>();
+  const add = (value: string | undefined) => {
+    const trimmed = value?.trim();
+    if (!trimmed || trimmed.length < 4) return;
+    set.add(trimmed);
+    const jsonEscaped = JSON.stringify(trimmed).slice(1, -1);
+    if (jsonEscaped.length >= 4) set.add(jsonEscaped);
+    try {
+      const uriEncoded = encodeURIComponent(trimmed);
+      if (uriEncoded.length >= 4) set.add(uriEncoded);
+    } catch {
+    }
+  };
+  for (const raw of rawValues) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    add(trimmed);
+    const stripped = trimmed.replace(AUTH_SCHEME_PREFIX_RE, '');
+    if (stripped !== trimmed) add(stripped);
+    const basicMatch = BASIC_AUTH_VALUE_RE.exec(trimmed);
+    if (basicMatch) {
+      try {
+        const decoded = Buffer.from(basicMatch[1], 'base64').toString('utf8');
+        add(decoded);
+        const colonIdx = decoded.indexOf(':');
+        if (colonIdx >= 0) add(decoded.slice(colonIdx + 1));
+      } catch {
+      }
+    }
+  }
+  return [...set].sort((a, b) => b.length - a.length);
+}
+
+function sanitizeUpstreamErrorDetail(
+  rawBody: string | undefined,
+  outboundSecrets?: readonly (string | null | undefined)[],
+): string | undefined {
+  const trimmed = rawBody?.trim();
+  if (!trimmed) return undefined;
+  let output = trimmed.slice(0, MAX_ERROR_BODY_BYTES);
+  for (const secret of collectSecretVariants(outboundSecrets)) {
+    output = output.split(secret).join('<redacted>');
+  }
+  return redactSensitiveText(output)
+    .replace(QUOTED_SENSITIVE_FIELD_RE, '$1<redacted>')
+    .replace(UNQUOTED_SENSITIVE_FIELD_RE, '$1<redacted>')
     .slice(0, UPSTREAM_ERROR_DETAIL_MAX_CHARS);
 }
 
@@ -43,6 +128,7 @@ function logProviderUpstreamError(
 ): void {
   try {
     const upstream = upstreamOriginForLog(upstreamBase);
+    const logDetail = event.code === 'AUTH_INVALID' ? undefined : event.detail;
     logger.warn('provider upstream request failed', {
       agent: event.agent,
       providerId: event.providerId,
@@ -53,7 +139,7 @@ function logProviderUpstreamError(
       retryable: event.retryable,
       ...(event.errorType ? { errorType: event.errorType } : {}),
       ...(event.reqId !== undefined ? { reqId: event.reqId } : {}),
-      ...(event.detail ? { detail: event.detail } : {}),
+      ...(logDetail ? { detail: logDetail } : {}),
     });
   } catch {
   }
@@ -148,6 +234,8 @@ export function reportProviderUpstreamError(params: {
   providerName?: string;
   sessionId?: string;
   upstreamBase?: string;
+  outboundHeaders?: Readonly<Record<string, string | undefined>>;
+  outboundSecrets?: readonly (string | null | undefined)[];
   status: number;
   bodyText: string;
   now?: () => number;
@@ -159,6 +247,11 @@ export function reportProviderUpstreamError(params: {
   const bucket = isRetryableUpstream5xx({ retryable: cls.retryable, status: params.status }) ? '5xx' : 'non5xx';
   const key = `${params.agent}:${sessionId ?? ''}:${params.providerId}:${cls.code}:${bucket}`;
   if (!tryAcquireThrottleSlot(bridgeLastEmit, key, now())) return;
+  const secrets = [
+    ...extractHeaderSecrets(params.outboundHeaders),
+    ...(params.outboundSecrets ?? []),
+    ...extractUrlSecrets(params.upstreamBase),
+  ];
   const event: ProviderUpstreamErrorEvent = {
     agent: params.agent,
     providerId: params.providerId,
@@ -167,7 +260,7 @@ export function reportProviderUpstreamError(params: {
     code: cls.code,
     retryable: cls.retryable,
     status: params.status,
-    detail: sanitizeUpstreamErrorDetail(cls.detail),
+    detail: sanitizeUpstreamErrorDetail(params.bodyText, secrets),
     errorType: extractErrorTypeFromBody(params.bodyText),
   };
   logProviderUpstreamError(params.logger ?? defaultLog, event, params.upstreamBase);
@@ -290,6 +383,11 @@ export function createProviderUpstreamErrorObserver(
         const bucket = isRetryableUpstream5xx({ retryable: cls.retryable, status: ctx.status }) ? '5xx' : 'non5xx';
         const key = `${sessionId ?? ''}:${providerId}:${cls.code}:${bucket}`;
         if (!tryAcquireThrottleSlot(lastEmit, key, now())) return;
+        const secrets = [
+          ...extractHeaderSecrets(ctx.outboundHeaders),
+          ...extractHeaderSecrets(ctx.requestHeaders),
+          ...extractUrlSecrets(ctx.upstreamBase),
+        ];
         const event: ProviderUpstreamErrorEvent = {
           agent: opts.agent,
           providerId,
@@ -298,7 +396,7 @@ export function createProviderUpstreamErrorObserver(
           code: cls.code,
           retryable: cls.retryable,
           status: ctx.status,
-          detail: !observeHealth ? sanitizeUpstreamErrorDetail(cls.detail) : undefined,
+          detail: !observeHealth ? sanitizeUpstreamErrorDetail(bodyText, secrets) : undefined,
           errorType: extractErrorTypeFromBody(bodyText),
           reqId: ctx.reqId,
         };
