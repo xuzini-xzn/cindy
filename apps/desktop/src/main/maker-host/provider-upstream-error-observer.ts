@@ -31,8 +31,9 @@ const UNQUOTED_SENSITIVE_FIELD_RE = new RegExp(
   'gi',
 );
 const AUTH_SCHEME_PREFIX_RE = /^[A-Za-z0-9._-]+\s+/;
-const BASIC_AUTH_VALUE_RE = /^basic\s+([A-Za-z0-9+/=]{4,})$/i;
-const SENSITIVE_HEADER_NAME_RE = /(?:auth|key|token|secret|cookie|session|cred(?:ential)?|pass(?:word|wd)?|sig(?:nature)?)/i;
+const BASIC_AUTH_VALUE_RE = /^basic\s+([A-Za-z0-9+/_-]{4,}={0,2})$/i;
+const SENSITIVE_HEADER_NAME_RE =
+  /(?:auth|key|token|secret|cookie|session|cred(?:ential)?|pass(?:word|wd)?|sig(?:nature)?|(?:^|[-_])sid(?:$|[-_]))/i;
 const INTERNAL_NON_SECRET_HEADER_RE =
   /^x-(?:claude-code-session-id|cindy-(?:pi-)?session-id|cindy-native-bridge-session|cindy-auth-realm)$/i;
 const COOKIE_HEADER_NAME_RE = /cookie/i;
@@ -97,11 +98,8 @@ function extractUrlSecrets(rawUrl: string | undefined): string[] {
   try {
     const parsed = new URL(rawUrl, 'http://localhost');
     const values: string[] = [];
-    if (parsed.password) {
-      values.push(parsed.password);
-    } else if (parsed.username) {
-      values.push(parsed.username);
-    }
+    if (parsed.password) values.push(parsed.password);
+    if (parsed.username) values.push(parsed.username);
     for (const [k, v] of parsed.searchParams.entries()) {
       if (v && SENSITIVE_HEADER_NAME_RE.test(k)) values.push(v);
     }
@@ -146,16 +144,15 @@ function collectSecretVariants(rawValues: readonly (string | null | undefined)[]
     const basicMatch = BASIC_AUTH_VALUE_RE.exec(trimmed);
     if (basicMatch) {
       try {
-        const decoded = Buffer.from(basicMatch[1], 'base64').toString('utf8');
+        const normalized = basicMatch[1].replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = Buffer.from(normalized, 'base64').toString('utf8');
         add(decoded);
         const colonIdx = decoded.indexOf(':');
         if (colonIdx >= 0) {
+          const username = decoded.slice(0, colonIdx);
           const password = decoded.slice(colonIdx + 1);
-          if (password) {
-            add(password);
-          } else if (colonIdx > 0) {
-            add(decoded.slice(0, colonIdx));
-          }
+          if (username) add(username);
+          if (password) add(password);
         }
       } catch {
       }

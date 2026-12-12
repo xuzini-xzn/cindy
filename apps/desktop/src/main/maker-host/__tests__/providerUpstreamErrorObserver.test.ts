@@ -521,18 +521,24 @@ describe('createProviderUpstreamErrorObserver', () => {
     expect(String(events[3]?.detail ?? '')).not.toContain('SUPER_LONG_OPAQUE_SE');
 
     t += 31_000;
-    const basicHeader = `Basic ${Buffer.from('demo-user:super-basic-pass-999').toString('base64')}`;
+    const basicHeader = `Basic ${Buffer.from('opaque-basic-principal-123:super-basic-pass-999').toString('base64')}`;
     drive(
       observer,
       ctx({
         status: 403,
         reqId: 64,
+        upstreamBase: 'https://opaque-url-user-456:x-oauth-basic@api.example.com/v1',
         outboundHeaders: { authorization: basicHeader },
       }),
-      Buffer.from('{"error":{"message":"upstream rejected super-basic-pass-999"}}'),
+      Buffer.from(
+        '{"error":{"message":"Gateway rejected principal opaque-basic-principal-123 pass super-basic-pass-999 url opaque-url-user-456"}}',
+      ),
     );
     expect(logged).toHaveLength(5);
-    expect(String(logged[4]?.ctx?.detail ?? '')).not.toContain('super-basic-pass-999');
+    const basicLogDetail = String(logged[4]?.ctx?.detail ?? '');
+    expect(basicLogDetail).not.toContain('opaque-basic-principal-123');
+    expect(basicLogDetail).not.toContain('super-basic-pass-999');
+    expect(basicLogDetail).not.toContain('opaque-url-user-456');
 
     t += 31_000;
     const userOnlyBasicHeader = `Basic ${Buffer.from('opaque-basic-user-key-777:').toString('base64')}`;
@@ -814,18 +820,21 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
     expect(String(events[4]?.detail ?? '')).not.toContain('opaque-bridge-session-123456');
 
     t += 31_000;
+    const bridgeBasicHeader = `Basic ${Buffer.from('opaque-bridge-user-key-123456:x-oauth-basic').toString('base64')}`;
     reportProviderUpstreamError({
       agent: 'codex',
       providerId: 'bridge-provider',
       providerName: 'Command Code',
       sessionId: 'codex-session',
-      upstreamBase: 'https://relay.example.com',
-      requestUrl: '/v1/chat/completions?key=opaque-bridge-query-777',
+      upstreamBase: 'https://opaque-bridge-url-user-999:x-oauth-basic@relay.example.com',
+      requestUrl: '/v1/chat/completions?key=opaque-bridge-query-777&sid=opaque-bridge-sid-321',
       outboundHeaders: {
         'x-cindy-proxy-token': 'opaque-bridge-proxy-888',
+        authorization: bridgeBasicHeader,
       },
-      status: 400,
-      bodyText: 'Gateway rejected opaque-bridge-query-777 and opaque-bridge-proxy-888',
+      status: 403,
+      bodyText:
+        'Gateway rejected principal opaque-bridge-user-key-123456 url opaque-bridge-url-user-999 query opaque-bridge-query-777 sid opaque-bridge-sid-321 proxy opaque-bridge-proxy-888',
       now: () => t,
       logger: {
         warn: (message: string, context?: Record<string, unknown>) => {
@@ -835,7 +844,10 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
     });
     expect(logged).toHaveLength(5);
     const bridgeQueryDetail = String(logged[4]?.ctx?.detail ?? '');
+    expect(bridgeQueryDetail).not.toContain('opaque-bridge-user-key-123456');
+    expect(bridgeQueryDetail).not.toContain('opaque-bridge-url-user-999');
     expect(bridgeQueryDetail).not.toContain('opaque-bridge-query-777');
+    expect(bridgeQueryDetail).not.toContain('opaque-bridge-sid-321');
     expect(bridgeQueryDetail).not.toContain('opaque-bridge-proxy-888');
   });
 });
