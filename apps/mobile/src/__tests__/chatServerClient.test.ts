@@ -1741,6 +1741,44 @@ it.each([
   expect(request.mock.calls.filter(([, method]) => method === 'POST')).toHaveLength(expectedPosts);
 });
 
+it.each([false, true])('stops later off-snapshot lookup batches when owner changes mid-lookup (stored=%s)', async withHistory => {
+  const data = snapshot();
+  data.messages = [message(20)];
+  data.members.push({ ...data.members[0]!, id: id(12), kind: 'bot', assistant: true, ownerActorId: '' });
+  const sourceIds = [25, 26, 27, 28, 29, 30];
+  let current = true;
+  const lookedUpIds: string[] = [];
+  const request = vi.fn(async (path: string, method?: string) => {
+    if (method === 'POST') return {};
+    if (path === '/me') return { actor: { id: id(10), kind: 'human' } };
+    if (path.endsWith('/snapshot')) return data;
+    if (path.endsWith('/plans')) throw new Error('unexpected /plans read during thread stop');
+    if (path.endsWith('/executions')) return sourceIds.map((sourceNum, index) => ({
+      id: id(40 + index), bot_id: id(12), requester_id: id(10), source_message_id: id(sourceNum), status: 'running', epoch: 1,
+    }));
+    const match = /\/messages\/([^/]+)$/.exec(path);
+    if (match) {
+      lookedUpIds.push(match[1]!);
+      current = false;
+      const num = sourceIds.find(n => id(n) === match[1])!;
+      return { ...message(num), threadRootId: id(20) };
+    }
+    throw new Error(path);
+  });
+  const historyLookup = vi.fn(async (_room: string, ids: readonly string[]) => {
+    const entries = await Promise.all(ids.map(async msgId => [msgId, { message: await request(`/conversations/${id(1)}/messages/${msgId}`) }] as const));
+    return new Map(entries);
+  });
+  const client = createChatServerClient(
+    request as any,
+    undefined,
+    withHistory ? async () => ({ lookup: historyLookup }) as any : undefined,
+  );
+  await expect(client.stop(id(1), 'thread-batch-cancel', undefined, () => current, id(20))).rejects.toThrow('OWNER_CHANGED');
+  expect(lookedUpIds).toEqual(sourceIds.slice(0, 4).map(id));
+  expect(request.mock.calls.filter(([, method]) => method === 'POST')).toHaveLength(0);
+});
+
 it('keeps main and two topics isolated including waiting work and unknown sources', () => {
   const messages = [message(20), { ...message(21), threadRootId: id(20) }, { ...message(22), threadRootId: id(19) }];
   const page = { snapshot: snapshot(), messages, before: null, executions: [20, 21, 22, 99].map(n => ({

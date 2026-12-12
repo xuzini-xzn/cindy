@@ -1884,20 +1884,24 @@ export function createChatServerClient(request: ChatRequest, personalList = crea
             .map(execution => execution.source_message_id),
         )];
         if (unknownSources.length) {
-          check();
-          const lookedUp = await lookup(room, unknownSources.map(chatId));
-          check();
+          const validatedSources = unknownSources.map(chatId);
           const failedSources = new Map<string, unknown>();
-          for (const [id, result] of lookedUp) {
-            if ('error' in result) {
-              if (!denied(result.error)) failedSources.set(id, result.error);
-              sourceMessages.set(id, undefined);
-              continue;
+          for (let offset = 0; offset < validatedSources.length; offset += 4) {
+            check();
+            const lookedUp = await lookup(room, validatedSources.slice(offset, offset + 4));
+            check();
+            for (const [id, result] of lookedUp) {
+              if ('error' in result) {
+                if (!denied(result.error)) failedSources.set(id, result.error);
+                sourceMessages.set(id, undefined);
+                continue;
+              }
+              sourceMessages.set(id, 'message' in result ? result.message : undefined);
             }
-            sourceMessages.set(id, 'message' in result ? result.message : undefined);
           }
           if (failedSources.size) {
             for (const execution of candidates) {
+              if (execution.target_thread_root_id !== undefined || execution.threadRootId !== undefined) continue;
               const error = failedSources.get(execution.source_message_id);
               if (!error) continue;
               const controllable = mayStopWork(snapshot.members, self, execution.bot_id, execution.requester_id);
