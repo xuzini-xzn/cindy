@@ -1765,18 +1765,70 @@ it.each([false, true])('stops later off-snapshot lookup batches when owner chang
     }
     throw new Error(path);
   });
-  const historyLookup = vi.fn(async (_room: string, ids: readonly string[]) => {
-    const entries = await Promise.all(ids.map(async msgId => [msgId, { message: await request(`/conversations/${id(1)}/messages/${msgId}`) }] as const));
-    return new Map(entries);
-  });
   const client = createChatServerClient(
     request as any,
     undefined,
-    withHistory ? async () => ({ lookup: historyLookup }) as any : undefined,
+    withHistory ? async () => ({ cachedMessages: () => [] }) as any : undefined,
   );
   await expect(client.stop(id(1), 'thread-batch-cancel', undefined, () => current, id(20))).rejects.toThrow('OWNER_CHANGED');
   expect(lookedUpIds).toEqual(sourceIds.slice(0, 4).map(id));
   expect(request.mock.calls.filter(([, method]) => method === 'POST')).toHaveLength(0);
+});
+
+it('resolves thread-stop sources from cachedMessages and direct GETs without syncing invalidated ChatHistory', async () => {
+  const data = snapshot();
+  const rootA = message(20);
+  const cachedReplyA = { ...message(21), threadRootId: id(20) };
+  const foreignOffSnapshot = { ...message(25), threadRootId: id(19) };
+  data.messages = [rootA];
+  data.members.push({ ...data.members[0]!, id: id(12), kind: 'bot', assistant: true, ownerActorId: '' });
+  const seenPaths: string[] = [];
+  let failChanges = false;
+  const request = vi.fn(async (path: string, method?: string) => {
+    seenPaths.push(`${method ?? 'GET'} ${path}`);
+    if (method === 'POST') return {};
+    if (path === '/me') return { actor: { id: id(10), kind: 'human' } };
+    if (path.endsWith('/snapshot')) return data;
+    if (path.endsWith('/plans')) throw new Error('unexpected /plans read during thread stop');
+    if (path.includes('/changes')) {
+      if (failChanges) throw Object.assign(new Error('CHANGES_503'), { status: 503 });
+      return { head: '21', cursor: '21', changes: [], hasMore: false };
+    }
+    if (path.endsWith('/executions')) return [
+      { id: id(31), bot_id: id(12), requester_id: id(10), source_message_id: id(21), status: 'running', epoch: 1 },
+      { id: id(32), bot_id: id(12), requester_id: id(99), source_message_id: id(25), status: 'running', epoch: 1 },
+    ];
+    if (path.endsWith(`/messages/${id(25)}`)) return foreignOffSnapshot;
+    if (path.endsWith(`/messages/${id(21)}`)) throw new Error('unexpected GET for cached message');
+    throw new Error(path);
+  });
+  const storedState: ChatHistoryState = {
+    generation: 'gen-1',
+    cursor: '21',
+    metadataDirty: false,
+    snapshot: data as any,
+    messages: { [rootA.id]: rootA as any, [cachedReplyA.id]: cachedReplyA as any },
+    pages: { [`limit=100&threadRootId=${rootA.id}`]: [cachedReplyA.id] },
+  };
+  const history = createChatHistory({
+    api: request as any,
+    current: () => true,
+    newGeneration: () => 'gen-2',
+    store: { read: async () => storedState, write: async () => {} },
+  });
+  await history.snapshot(id(1));
+  history.invalidate(id(1));
+  failChanges = true;
+  seenPaths.length = 0;
+
+  const client = createChatServerClient(request as any, undefined, async () => history);
+  await client.stop(id(1), 'thread-no-sync', undefined, () => true, id(20));
+
+  expect(seenPaths.some(entry => entry.includes('/changes'))).toBe(false);
+  expect(seenPaths.filter(entry => entry.endsWith('/snapshot'))).toHaveLength(1);
+  expect(seenPaths.filter(entry => entry.startsWith('POST '))).toEqual([
+    `POST /conversations/${id(1)}/executions/${id(31)}/control?runEpoch=1`,
+  ]);
 });
 
 it('keeps main and two topics isolated including waiting work and unknown sources', () => {

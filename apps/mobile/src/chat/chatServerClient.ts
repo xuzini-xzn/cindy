@@ -1877,7 +1877,17 @@ export function createChatServerClient(request: ChatRequest, personalList = crea
       let unresolvedForeignScopeError: unknown;
       if (targetThread) {
         const candidates = executions.filter(execution => ['queued', 'running', 'needs_input'].includes(execution.status) && !execution.plan_id);
-        const sourceMessages = new Map<string, ChatMessage | undefined>(snapshot.messages.map(message => [message.id, message]));
+        const sourceMessages = new Map<string, ChatMessage | undefined>();
+        const stored = account.peekHistory?.(self) ?? await cache()?.catch(() => undefined);
+        check();
+        if (stored?.cachedMessages) {
+          try {
+            for (const message of stored.cachedMessages<ChatMessage>(room)) sourceMessages.set(message.id, message);
+          } catch (error) {
+            if (error instanceof Error && error.message === 'OWNER_CHANGED') throw error;
+          }
+        }
+        for (const message of snapshot.messages) sourceMessages.set(message.id, message);
         const unknownSources = [...new Set(
           candidates
             .filter(execution => execution.target_thread_root_id === undefined && execution.threadRootId === undefined && execution.source_message_id && !sourceMessages.has(execution.source_message_id))
@@ -1888,7 +1898,7 @@ export function createChatServerClient(request: ChatRequest, personalList = crea
           const failedSources = new Map<string, unknown>();
           for (let offset = 0; offset < validatedSources.length; offset += 4) {
             check();
-            const lookedUp = await lookup(room, validatedSources.slice(offset, offset + 4));
+            const lookedUp = await fetchMessages(room, validatedSources.slice(offset, offset + 4));
             check();
             for (const [id, result] of lookedUp) {
               if ('error' in result) {
@@ -1896,7 +1906,7 @@ export function createChatServerClient(request: ChatRequest, personalList = crea
                 sourceMessages.set(id, undefined);
                 continue;
               }
-              sourceMessages.set(id, 'message' in result ? result.message : undefined);
+              sourceMessages.set(id, result.message);
             }
           }
           if (failedSources.size) {
