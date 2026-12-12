@@ -373,7 +373,7 @@ describe('createProviderUpstreamErrorObserver', () => {
 
     expect(logged).toHaveLength(1);
     expect(logged[0]?.message).toBe('provider upstream request failed');
-    expect(logged[0]?.ctx).toMatchObject({
+    expect(logged[0]?.ctx).toEqual({
       agent: 'claude-code',
       providerId: 'command-code',
       sessionId: 'fg-session',
@@ -384,8 +384,8 @@ describe('createProviderUpstreamErrorObserver', () => {
       errorType: 'agent_router_api_error',
       reqId: 42,
     });
-    expect(String(logged[0]?.ctx?.detail)).toContain('blocked');
-    expect(String(logged[0]?.ctx?.detail)).not.toContain('sk-secret-123456');
+    expect(logged[0]?.ctx?.detail).toBeUndefined();
+    expect(JSON.stringify(logged[0])).not.toContain('sk-secret-123456');
     expect(String(logged[0]?.ctx?.upstream)).not.toContain('/provider/v1');
     expect(String(logged[0]?.ctx?.upstream)).not.toContain('secret=abc');
 
@@ -413,51 +413,7 @@ describe('createProviderUpstreamErrorObserver', () => {
     expect(logged).toHaveLength(2);
   });
 
-  it('redacts opaque credentials inside escaped nested JSON error messages while preserving benign prose', () => {
-    const events: ProviderUpstreamErrorEvent[] = [];
-    const logged: Array<{ message: string; ctx?: Record<string, unknown> }> = [];
-    setProviderUpstreamErrorBroadcaster((e) => events.push(e));
-    const observer = createProviderUpstreamErrorObserver({
-      agent: 'claude-code',
-      resolveSessionId: () => 'fg-session',
-      resolveUserProviderId: () => 'command-code',
-      resolveUserProviderName: () => 'Command Code',
-      logger: {
-        warn: (message: string, context?: Record<string, unknown>) => {
-          logged.push({ message, ctx: context });
-        },
-      },
-    });
-
-    const nestedBody = JSON.stringify({
-      error: {
-        type: 'agent_router_api_error',
-        message:
-          'missing authorization header upstream: {\\"x-api-key\\":\\"opaque-credential-123456\\",\\"authorization\\":\\"CustomScheme opaque-auth-789\\",\\"x-goog-api-key\\":\\"opaque-goog-999\\",\\"model\\":\\"claude\\"}',
-      },
-    });
-    drive(observer, ctx({ status: 400, reqId: 55 }), Buffer.from(nestedBody));
-
-    expect(logged).toHaveLength(1);
-    const detail = String(logged[0]?.ctx?.detail ?? '');
-    expect(detail).toContain('missing authorization header upstream');
-    expect(detail).toContain('claude');
-    expect(detail).not.toContain('opaque-credential-123456');
-    expect(detail).not.toContain('opaque-auth-789');
-    expect(detail).not.toContain('opaque-goog-999');
-    expect(String(events[0]?.detail ?? '')).not.toContain('opaque-credential-123456');
-
-    const singleEscapedBody =
-      '{"error":{"message":"serialized headers {\\"x-api-key\\":\\"opaque-single-111\\",\\"authorization\\":\\"Basic dXNlcjpwYXNz\\"}"}}';
-    drive(observer, ctx({ status: 403, reqId: 56 }), Buffer.from(singleEscapedBody));
-    expect(logged).toHaveLength(2);
-    const singleDetail = String(logged[1]?.ctx?.detail ?? '');
-    expect(singleDetail).not.toContain('opaque-single-111');
-    expect(singleDetail).not.toContain('dXNlcjpwYXNz');
-    expect(String(events[1]?.detail ?? '')).not.toContain('opaque-single-111');
-  });
-
-  it('redacts opaque outbound credentials by value, prose API key messages, and omits detail on AUTH_INVALID logs', () => {
+  it('never writes untrusted response body detail or credentials in any encoding to default warn logs', () => {
     const events: ProviderUpstreamErrorEvent[] = [];
     const logged: Array<{ message: string; ctx?: Record<string, unknown> }> = [];
     setProviderUpstreamErrorBroadcaster((e) => events.push(e));
@@ -475,125 +431,64 @@ describe('createProviderUpstreamErrorObserver', () => {
       },
     });
 
-    drive(
-      observer,
-      ctx({
+    const payloads = [
+      {
         status: 400,
-        reqId: 60,
-        outboundHeaders: { authorization: 'Bearer opaque-echoed-no-label-999' },
-      }),
-      Buffer.from('{"error":{"message":"gateway rejected opaque-echoed-no-label-999"}}'),
-    );
-    t += 31_000;
-    drive(
-      observer,
-      ctx({ status: 400, reqId: 61 }),
-      Buffer.from('{"error":{"message":"Incorrect API key provided: opaque-prose-key-777."}}'),
-    );
-    t += 31_000;
-    drive(
-      observer,
-      ctx({ status: 401, reqId: 62 }),
-      Buffer.from('{"error":{"message":"unrecognized credential opaque-401-secret"}}'),
-    );
+        reqId: 55,
+        upstreamBase: 'https://opaque-user:x-oauth-basic@relay.example.com/v1?api_key=opaque-query-1',
+        body: JSON.stringify({
+          error: {
+            type: 'agent_router_api_error',
+            message: 'serialized headers {\\"x-api-key\\":\\"opaque-credential-123456\\"}',
+          },
+        }),
+        leaks: ['opaque-user', 'x-oauth-basic', 'opaque-query-1', 'opaque-credential-123456'],
+      },
+      {
+        status: 403,
+        reqId: 56,
+        upstreamBase: 'not-a-valid-url',
+        body: '{"error":{"message":"Gateway rejected opaque+tok\\/999, session opaque-session-123456, principal opaque-basic-user-123, route opaque-route-query-123456"}}',
+        leaks: ['opaque+tok', 'opaque-session-123456', 'opaque-basic-user-123', 'opaque-route-query-123456'],
+      },
+      {
+        status: 401,
+        reqId: 57,
+        upstreamBase: 'https://relay.example.com/v1',
+        body: '{"error":{"message":"Incorrect API key provided: opaque-prose-key-777"}}',
+        leaks: ['opaque-prose-key-777'],
+      },
+    ];
+
+    for (const item of payloads) {
+      t += 31_000;
+      drive(
+        observer,
+        ctx({
+          status: item.status,
+          reqId: item.reqId,
+          upstreamBase: item.upstreamBase,
+          outboundHeaders: {
+            authorization: `Basic ${Buffer.from('opaque-basic-user-123:x-oauth-basic').toString('base64')}`,
+            Cookie: 'sid=opaque-session-123456',
+            'x-api-key': 'opaque+tok/999',
+          },
+        }),
+        Buffer.from(item.body),
+      );
+      const entry = logged.at(-1);
+      expect(entry?.ctx?.detail).toBeUndefined();
+      const serialized = JSON.stringify(entry);
+      for (const secret of item.leaks) {
+        expect(serialized).not.toContain(secret);
+      }
+    }
 
     expect(logged).toHaveLength(3);
-    expect(String(logged[0]?.ctx?.detail ?? '')).not.toContain('opaque-echoed-no-label-999');
-    expect(String(events[0]?.detail ?? '')).not.toContain('opaque-echoed-no-label-999');
-    expect(String(logged[1]?.ctx?.detail ?? '')).not.toContain('opaque-prose-key-777');
-    expect(String(events[1]?.detail ?? '')).not.toContain('opaque-prose-key-777');
+    expect(logged[0]?.ctx?.upstream).toBe('https://relay.example.com');
+    expect(logged[1]?.ctx?.upstream).toBe('<invalid-url>');
     expect(logged[2]?.ctx?.code).toBe('AUTH_INVALID');
-    expect(logged[2]?.ctx?.detail).toBeUndefined();
-
-    t += 31_000;
-    const boundarySecret = 'SUPER_LONG_OPAQUE_SECRET_1234567890_ABCDEFGH';
-    drive(
-      observer,
-      ctx({
-        status: 400,
-        reqId: 63,
-        outboundHeaders: { 'x-api-key': boundarySecret },
-      }),
-      Buffer.from(`${'x'.repeat(480)}${boundarySecret}`),
-    );
-    expect(logged).toHaveLength(4);
-    expect(String(logged[3]?.ctx?.detail ?? '')).not.toContain('SUPER_LONG_OPAQUE_SE');
-    expect(String(events[3]?.detail ?? '')).not.toContain('SUPER_LONG_OPAQUE_SE');
-
-    t += 31_000;
-    const basicHeader = `Basic ${Buffer.from('opaque-basic-principal-123:super-basic-pass-999').toString('base64')}`;
-    drive(
-      observer,
-      ctx({
-        status: 403,
-        reqId: 64,
-        upstreamBase: 'https://opaque-url-user-456:x-oauth-basic@api.example.com/v1',
-        outboundHeaders: { authorization: basicHeader },
-      }),
-      Buffer.from(
-        '{"error":{"message":"Gateway rejected principal opaque-basic-principal-123 pass super-basic-pass-999 url opaque-url-user-456"}}',
-      ),
-    );
-    expect(logged).toHaveLength(5);
-    const basicLogDetail = String(logged[4]?.ctx?.detail ?? '');
-    expect(basicLogDetail).not.toContain('opaque-basic-principal-123');
-    expect(basicLogDetail).not.toContain('super-basic-pass-999');
-    expect(basicLogDetail).not.toContain('opaque-url-user-456');
-
-    t += 31_000;
-    const userOnlyBasicHeader = `Basic ${Buffer.from('opaque-basic-user-key-777:').toString('base64')}`;
-    drive(
-      observer,
-      ctx({
-        status: 403,
-        reqId: 65,
-        url: '/v1beta/models/gemini:generateContent?key=opaque-query-key-888',
-        outboundHeaders: {
-          Cookie: 'sid=opaque-session-123456; csrf="quoted-csrf-789"; enc=opaque%2Btok%2F999',
-          authorization: userOnlyBasicHeader,
-        },
-      }),
-      Buffer.from(
-        'Gateway rejected session opaque-session-123456, csrf quoted-csrf-789, decoded opaque+tok/999, query opaque-query-key-888, basic opaque-basic-user-key-777',
-      ),
-    );
-    expect(logged).toHaveLength(6);
-    const cookieLogDetail = String(logged[5]?.ctx?.detail ?? '');
-    expect(cookieLogDetail).not.toContain('opaque-session-123456');
-    expect(cookieLogDetail).not.toContain('quoted-csrf-789');
-    expect(cookieLogDetail).not.toContain('opaque+tok/999');
-    expect(cookieLogDetail).not.toContain('opaque-query-key-888');
-    expect(cookieLogDetail).not.toContain('opaque-basic-user-key-777');
-    expect(cookieLogDetail).toContain('Gateway rejected session <redacted>');
-    expect(String(events[5]?.detail ?? '')).not.toContain('opaque-session-123456');
-
-    t += 31_000;
-    drive(
-      observer,
-      ctx({
-        status: 403,
-        reqId: 66,
-        requestHeaders: {
-          'x-claude-code-session-id': 'sdk-session-visible',
-          'x-cindy-pi-session-id': 'pi-session-visible',
-          'x-cindy-pi-session-token': 'opaque-pi-token-111',
-          'x-cindy-proxy-token': 'opaque-proxy-token-222',
-        },
-        outboundHeaders: {
-          'x-cindy-api-key': 'opaque-cindy-key-333',
-        },
-      }),
-      Buffer.from(
-        'sdk-session-visible pi-session-visible rejected opaque-pi-token-111 opaque-proxy-token-222 opaque-cindy-key-333',
-      ),
-    );
-    expect(logged).toHaveLength(7);
-    const cindyHeaderDetail = String(logged[6]?.ctx?.detail ?? '');
-    expect(cindyHeaderDetail).toContain('sdk-session-visible');
-    expect(cindyHeaderDetail).toContain('pi-session-visible');
-    expect(cindyHeaderDetail).not.toContain('opaque-pi-token-111');
-    expect(cindyHeaderDetail).not.toContain('opaque-proxy-token-222');
-    expect(cindyHeaderDetail).not.toContain('opaque-cindy-key-333');
+    expect(events).toHaveLength(3);
   });
 });
 
@@ -695,7 +590,7 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
     ]);
   });
 
-  it('logs sanitized bridge errors and still broadcasts if the logger throws', () => {
+  it('logs structured metadata for bridge errors without raw detail and still broadcasts if the logger throws', () => {
     const events: ProviderUpstreamErrorEvent[] = [];
     const logged: Array<{ message: string; ctx?: Record<string, unknown> }> = [];
     setProviderUpstreamErrorBroadcaster((e) => events.push(e));
@@ -705,9 +600,9 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
       providerId: 'bridge-provider',
       providerName: 'Command Code',
       sessionId: 'codex-session',
-      upstreamBase: 'https://api.commandcode.ai/provider/v1?token=leak',
+      upstreamBase: 'https://opaque-user:x-oauth-basic@api.commandcode.ai/provider/v1?token=leak',
       status: 400,
-      bodyText: '{"error":{"type":"invalid_request_error","message":"authorization: Bearer secret-xyz"}}',
+      bodyText: '{"error":{"type":"invalid_request_error","message":"authorization: Bearer secret-xyz; opaque+tok\\/999"}}',
       now: () => t,
       logger: {
         warn: (message: string, context?: Record<string, unknown>) => {
@@ -716,17 +611,44 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
       },
     });
     expect(logged).toHaveLength(1);
-    expect(logged[0]?.ctx).toMatchObject({
+    expect(logged[0]?.ctx).toEqual({
       agent: 'codex',
       providerId: 'bridge-provider',
       sessionId: 'codex-session',
       upstream: 'https://api.commandcode.ai',
       status: 400,
       code: 'UNKNOWN',
+      retryable: false,
       errorType: 'invalid_request_error',
     });
-    expect(String(logged[0]?.ctx?.detail)).not.toContain('secret-xyz');
-    expect(String(events[0]?.detail)).not.toContain('secret-xyz');
+    expect(logged[0]?.ctx?.detail).toBeUndefined();
+    const firstLogJson = JSON.stringify(logged[0]);
+    expect(firstLogJson).not.toContain('secret-xyz');
+    expect(firstLogJson).not.toContain('opaque+tok');
+    expect(firstLogJson).not.toContain('opaque-user');
+    expect(firstLogJson).not.toContain('x-oauth-basic');
+    expect(firstLogJson).not.toContain('token=leak');
+
+    t += 31_000;
+    reportProviderUpstreamError({
+      agent: 'codex',
+      providerId: 'bridge-provider',
+      providerName: 'Command Code',
+      sessionId: 'codex-session',
+      status: 403,
+      bodyText: '{"error":{"message":"Gateway rejected session opaque-session-123456 and principal opaque-user-key-123456"}}',
+      now: () => t,
+      logger: {
+        warn: (message: string, context?: Record<string, unknown>) => {
+          logged.push({ message, ctx: context });
+        },
+      },
+    });
+    expect(logged).toHaveLength(2);
+    expect(logged[1]?.ctx?.detail).toBeUndefined();
+    const secondLogJson = JSON.stringify(logged[1]);
+    expect(secondLogJson).not.toContain('opaque-session-123456');
+    expect(secondLogJson).not.toContain('opaque-user-key-123456');
 
     t += 31_000;
     reportProviderUpstreamError({
@@ -743,111 +665,6 @@ describe('reportProviderUpstreamError (localHandler 桥接路径)', () => {
         },
       },
     });
-    expect(events).toHaveLength(2);
-
-    t += 31_000;
-    reportProviderUpstreamError({
-      agent: 'codex',
-      providerId: 'bridge-provider',
-      providerName: 'Command Code',
-      sessionId: 'codex-session',
-      outboundSecrets: ['opaque-bridge-secret-888'],
-      status: 400,
-      bodyText: '{"error":{"message":"Incorrect API key provided: opaque-bridge-prose-555; echoed opaque-bridge-secret-888"}}',
-      now: () => t,
-      logger: {
-        warn: (message: string, context?: Record<string, unknown>) => {
-          logged.push({ message, ctx: context });
-        },
-      },
-    });
-    expect(logged).toHaveLength(2);
-    expect(String(logged[1]?.ctx?.detail ?? '')).not.toContain('opaque-bridge-secret-888');
-    expect(String(logged[1]?.ctx?.detail ?? '')).not.toContain('opaque-bridge-prose-555');
-    expect(String(events[2]?.detail ?? '')).not.toContain('opaque-bridge-secret-888');
-    expect(String(events[2]?.detail ?? '')).not.toContain('opaque-bridge-prose-555');
-
-    t += 31_000;
-    const bridgeBoundarySecret = 'BRIDGE_HEADER_OVERRIDE_SECRET_1234567890';
-    reportProviderUpstreamError({
-      agent: 'codex',
-      providerId: 'bridge-provider',
-      providerName: 'Command Code',
-      sessionId: 'codex-session',
-      outboundHeaders: {
-        'X-Proxy-Token': bridgeBoundarySecret,
-        authorization: 'Bearer refreshed-oauth-token-888',
-      },
-      status: 400,
-      bodyText: `refreshed-oauth-token-888 ${'y'.repeat(460)}${bridgeBoundarySecret}`,
-      now: () => t,
-      logger: {
-        warn: (message: string, context?: Record<string, unknown>) => {
-          logged.push({ message, ctx: context });
-        },
-      },
-    });
-    expect(logged).toHaveLength(3);
-    expect(String(logged[2]?.ctx?.detail ?? '')).not.toContain('refreshed-oauth-token-888');
-    expect(String(logged[2]?.ctx?.detail ?? '')).not.toContain('BRIDGE_HEADER_OVERRI');
-    expect(String(events[3]?.detail ?? '')).not.toContain('BRIDGE_HEADER_OVERRI');
-
-    t += 31_000;
-    reportProviderUpstreamError({
-      agent: 'codex',
-      providerId: 'bridge-provider',
-      providerName: 'Command Code',
-      sessionId: 'codex-session',
-      outboundHeaders: {
-        Cookie: 'sid=opaque-bridge-session-123456; csrf="bridge-csrf-789"',
-        Authorization: 'Digest username="u", response="opaque-digest-999", realm="gateway"',
-      },
-      status: 403,
-      bodyText: 'Gateway rejected session opaque-bridge-session-123456 with csrf bridge-csrf-789 and digest opaque-digest-999',
-      now: () => t,
-      logger: {
-        warn: (message: string, context?: Record<string, unknown>) => {
-          logged.push({ message, ctx: context });
-        },
-      },
-    });
-    expect(logged).toHaveLength(4);
-    const bridgeCookieDetail = String(logged[3]?.ctx?.detail ?? '');
-    expect(bridgeCookieDetail).not.toContain('opaque-bridge-session-123456');
-    expect(bridgeCookieDetail).not.toContain('bridge-csrf-789');
-    expect(bridgeCookieDetail).not.toContain('opaque-digest-999');
-    expect(bridgeCookieDetail).toContain('Gateway rejected session <redacted>');
-    expect(String(events[4]?.detail ?? '')).not.toContain('opaque-bridge-session-123456');
-
-    t += 31_000;
-    const bridgeBasicHeader = `Basic ${Buffer.from('opaque-bridge-user-key-123456:x-oauth-basic').toString('base64')}`;
-    reportProviderUpstreamError({
-      agent: 'codex',
-      providerId: 'bridge-provider',
-      providerName: 'Command Code',
-      sessionId: 'codex-session',
-      upstreamBase: 'https://opaque-bridge-url-user-999:x-oauth-basic@relay.example.com',
-      requestUrl: '/v1/chat/completions?key=opaque-bridge-query-777&sid=opaque-bridge-sid-321',
-      outboundHeaders: {
-        'x-cindy-proxy-token': 'opaque-bridge-proxy-888',
-        authorization: bridgeBasicHeader,
-      },
-      status: 403,
-      bodyText:
-        'Gateway rejected principal opaque-bridge-user-key-123456 url opaque-bridge-url-user-999 query opaque-bridge-query-777 sid opaque-bridge-sid-321 proxy opaque-bridge-proxy-888',
-      now: () => t,
-      logger: {
-        warn: (message: string, context?: Record<string, unknown>) => {
-          logged.push({ message, ctx: context });
-        },
-      },
-    });
-    expect(logged).toHaveLength(5);
-    const bridgeQueryDetail = String(logged[4]?.ctx?.detail ?? '');
-    expect(bridgeQueryDetail).not.toContain('opaque-bridge-user-key-123456');
-    expect(bridgeQueryDetail).not.toContain('opaque-bridge-url-user-999');
-    expect(bridgeQueryDetail).not.toContain('opaque-bridge-query-777');
-    expect(bridgeQueryDetail).not.toContain('opaque-bridge-sid-321');
-    expect(bridgeQueryDetail).not.toContain('opaque-bridge-proxy-888');
+    expect(events).toHaveLength(3);
   });
 });

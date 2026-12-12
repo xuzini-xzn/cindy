@@ -758,12 +758,12 @@ function bridgeUpstreamErrorObserver(
   route: NonNullable<Awaited<ReturnType<typeof resolveSessionRoute>>>,
   downshift: DownshiftRequest | undefined,
   sessionId?: string,
-): ((info: { status: number; body: string; requestHeaders?: Readonly<Record<string, string>>; requestUrl?: string }) => void) | undefined {
+): ((info: { status: number; body: string }) => void) | undefined {
   const report = isCustomRoutedProvider({ source: route.providerSource });
   if (!report && !downshift) return;
   const providerId = route.providerId;
   const providerName = report ? getActiveCatalog().providers.find(p => p.id === providerId)?.name ?? providerId : providerId;
-  return ({ status, body, requestHeaders, requestUrl }) => {
+  return ({ status, body }) => {
     if (downshift) {
       downshift.transport = isDownshiftDenialStatus(status)
         && isCodexModelUnavailableError({ message: `HTTP ${status} ${body}` }) ? 'bridge' : undefined;
@@ -775,9 +775,6 @@ function bridgeUpstreamErrorObserver(
         providerName,
         ...(sessionId ? { sessionId } : {}),
         upstreamBase: route.routing.upstream,
-        ...(requestUrl ?? route.routing.requestPath ? { requestUrl: requestUrl ?? route.routing.requestPath } : {}),
-        outboundHeaders: { ...route.routing.headerOverride, ...requestHeaders },
-        outboundSecrets: [route.apiKey, route.oauthToken],
         status,
         bodyText: body,
       });
@@ -1769,9 +1766,7 @@ function createChatBridgeDecision(
             if (!response.ok && onUpstreamError
               && (isDownshiftDenialStatus(response.status) || isCustomRoutedProvider({ source: route.providerSource }))) {
               const body = await readBoundedResponseText(response.clone());
-              const initHeaders = init?.headers ? Object.fromEntries(new Headers(init.headers).entries()) : undefined;
-              const requestUrl = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
-              onUpstreamError({ status: response.status, body, requestHeaders: { ...headers, ...initHeaders }, requestUrl });
+              onUpstreamError({ status: response.status, body });
             }
             return response;
           },
