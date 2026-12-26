@@ -247,6 +247,51 @@ it.each(['timedOut', 'aborted', 'cleanupUnconfirmed'] as const)('does not ignore
   }
 });
 
+it.each([
+  { selective: false, reload: false }, { selective: true, reload: false },
+  { selective: false, reload: true }, { selective: true, reload: true },
+])('preserves long-path recovery index with selective=$selective and reload=$reload', async ({ selective, reload }) => {
+  const longFile = ['source', 'p'.repeat(72), 'f'.repeat(112) + '.txt'].join('/');
+  await fs.mkdir(path.dirname(path.join(repo, longFile)), { recursive: true });
+  await fs.writeFile(path.join(repo, longFile), 'long contents');
+  if (selective) {
+    await fs.mkdir(path.join(repo, '.claude'));
+    await fs.writeFile(path.join(repo, '.claude', 'rules.md'), 'tracked rules');
+  }
+  await git(repo, '-c', 'core.longpaths=true', 'add', '.');
+  await git(repo, 'commit', '-m', 'long path');
+  vi.spyOn(os, 'platform').mockReturnValue('win32');
+  const run = commands.gitExec;
+  let failure: commands.GitExecError | undefined;
+  vi.spyOn(commands, 'gitExec').mockImplementation(async (args, cwd, options) => {
+    if (!failure && options?.extraEnv?.GIT_INDEX_FILE && (args.includes('checkout') || args.includes('read-tree'))) {
+      await run(['read-tree', 'HEAD'], cwd, options);
+      await run(['checkout-index', '-u', '--', 'file.txt'], cwd, options);
+      failure = new commands.GitExecError({ args, exitCode: 255, stdout: '', stderr: `error: unable to create file ${longFile}: Filename too long` });
+      throw failure;
+    }
+    return run(args, cwd, options);
+  });
+  expect((await createWorktree({ sessionId, baseRepo: repo, name: 'long-failure', sourceBranch: 'main' })).ok).toBe(true);
+  await awaitBackgroundCheckout(sessionId);
+  expect(getBackgroundCheckoutFailure(sessionId)).toBe(failure);
+  const tree = state.registry.get(sessionId)!.path;
+  expect(path.join(tree, longFile).length).toBeGreaterThanOrEqual(260);
+  await fs.writeFile(path.join(tree, 'file.txt'), 'manual edit');
+  await fs.writeFile(path.join(tree, 'notes.txt'), 'untracked notes');
+  if (reload) {
+    const saved = JSON.stringify([...state.registry]);
+    _resetInMemoryBackgroundCheckoutStateForTests();
+    state.registry.clear();
+    for (const [id, meta] of JSON.parse(saved)) state.registry.set(id, meta);
+  }
+  await ensureBackgroundCheckoutReady(sessionId);
+  expect(await fs.readFile(path.join(tree, longFile), 'utf8')).toBe('long contents');
+  expect(await fs.readFile(path.join(tree, 'file.txt'), 'utf8')).toBe('manual edit');
+  expect(await fs.readFile(path.join(tree, 'notes.txt'), 'utf8')).toBe('untracked notes');
+  expect(state.registry.get(sessionId)).not.toHaveProperty('backgroundCheckoutPending');
+});
+
 it('keeps a timeout pending when the post-checkout hook fails and recovers when it is repaired', async () => {
   const tree = await cleanPendingTree();
   recordBackgroundCheckoutFailure(sessionId, new commands.GitExecError({ args: ['checkout'], exitCode: null, stdout: '', stderr: '', timedOut: true }));

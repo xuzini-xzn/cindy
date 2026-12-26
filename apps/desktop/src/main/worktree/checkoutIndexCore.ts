@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { gitExec, GitExecError, type GitExecOpts } from './gitExec';
+import { isConfirmedLongPathCheckoutFailure } from './longPathCheckout';
 
 export async function withCheckoutIndex(
   cwd: string,
@@ -36,7 +37,13 @@ export async function withCheckoutIndex(
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     await assertOwned();
-    await checkout({ ...options, extraEnv: { ...options.extraEnv, GIT_INDEX_FILE: privateIndex } });
+    let checkoutFailure: GitExecError | undefined;
+    try {
+      await checkout({ ...options, extraEnv: { ...options.extraEnv, GIT_INDEX_FILE: privateIndex } });
+    } catch (error) {
+      if (!isConfirmedLongPathCheckoutFailure(error)) throw error;
+      checkoutFailure = error;
+    }
     options.signal?.throwIfAborted();
     await assertOwned();
     await lock.writeFile(await fs.readFile(privateIndex));
@@ -46,6 +53,7 @@ export async function withCheckoutIndex(
     await assertOwned();
     await fs.rename(lockPath, index);
     published = true;
+    if (checkoutFailure) throw checkoutFailure;
   } catch (error) {
     if (error instanceof GitExecError && error.cleanupUnconfirmed) cleanup = false;
     throw error;
