@@ -43,6 +43,7 @@ import {
   createSelectSameAgentModel,
 } from '../sessionRuntimeSelectionLanding.js';
 import { createHandleSetModel, type SessionRuntimeSelectionPorts } from '../sessionRuntimeSelectionApply.js';
+import { createSetSessionEffort, createSetSessionFastMode, createStagePendingUserRuntimeAxis } from '../sessionRuntimeAxisSettings.js';
 import type { ModelWindowSwitchPreparationResult } from '../contextOverflowRollover.js';
 import { testModelChoiceStore } from './helpers/modelChoiceStore.js';
 import { createInputEnqueueHarness } from './inputEnqueueHarness.js';
@@ -307,9 +308,13 @@ describe('Pi model changes under the session lock', () => {
 });
 
 describe('remembering a local model', () => {
-  it.each((['explicit', 'model-group', 'fallback'] as const).flatMap(reason =>
-    (['tracker', 'native', 'late-native'] as const).map(busy => ({ reason, busy }))))(
-    'restores a busy Codex tool choice only when explicit ($reason, $busy)', async ({ reason, busy }) => {
+  it.each([
+    ...(['explicit', 'model-group', 'fallback'] as const).flatMap(reason =>
+      (['tracker', 'native', 'late-native'] as const).map(busy => ({ reason, busy, axis: undefined as 'effort' | 'fast' | undefined }))),
+    ...(['explicit', 'model-group'] as const).flatMap(reason =>
+      (['effort', 'fast'] as const).map(axis => ({ reason, busy: 'tracker' as const, axis }))),
+  ])(
+    'restores a busy Codex tool choice only when explicit ($reason, $busy, $axis)', async ({ reason, busy, axis }) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-pending-restart-'));
     const file = path.join(directory, 'sessions.db');
     let sqlite = new Database(file);
@@ -332,12 +337,13 @@ describe('remembering a local model', () => {
     Object.assign(f.live, { agentKind: 'codex', model });
     const provider = f.catalog.providers.find(item => item.id === 'openai')!;
     Object.assign(provider, { connected: true });
-    provider.models.codex = [{ id: model, name: model, contextWindow: 250_000, efforts: ['high'], defaultEffort: 'high' }];
+    provider.models.codex = [{ id: model, name: model, contextWindow: 250_000, efforts: ['low', 'high'], defaultEffort: 'high', supportsFastMode: true }];
     f.catalog.providers.push({ ...provider, id: 'codex-target' });
     const pickedKey = ['codex', 'codex-target', model].join('\0');
     const applySessionRuntimeSelection: Parameters<typeof createSessionControlRuntimeWriter>[0]['applySessionRuntimeSelection'] =
       (task, next, providerId, selection, internalOptions) =>
         f.select(task, next, providerId, undefined, selection, internalOptions);
+    const selectSameAgentModel = createSelectSameAgentModel({ applySessionRuntimeSelection });
     const writer = createSessionControlRuntimeWriter({
       agentSwitchPending: f.pendingSwitches, agentSwitchDeps: {},
       keepSessionTaskChoice: vi.fn(async () => {}),
@@ -366,6 +372,34 @@ describe('remembering a local model', () => {
         manualChoiceRevision: pendingModelGroupChoiceRevision(f.pendingSwitches.get(id), pickedKey),
       })).toBe(true);
     }
+    if (axis) {
+      const axisPorts = {
+        maker: { getSession: () => undefined },
+        agentSwitchPending: f.pendingSwitches,
+        stagePendingUserRuntimeAxis: createStagePendingUserRuntimeAxis({
+          agentSwitchDeps: { getSessionRow: async () => f.row, selectSameAgentModel } as unknown as MakerSessionAgentSwitchHandlerDeps,
+          agentSwitchPending: f.pendingSwitches,
+          readUsableAgentDeviceProviders: vi.fn(async () => []),
+          getDesktopProviderService: () => ({ listProviders: async () => f.catalog.providers }) as never,
+          persistSessionFields: vi.fn(async () => {}), wakeSessionInputAfterCredentialSwitch: vi.fn(),
+        }),
+        assertReviewSettingsUnlocked: vi.fn(), broadcastSessionRuntimeProjection: vi.fn(async () => {}),
+        captureSharedTaskSettingGuard: () => createSharedTaskSettingGuard(undefined, id, { admitted: false }),
+        updateScheduledPreference: vi.fn(), updateSavedScheduledAxis: vi.fn(async () => false),
+        resolvePendingRuntimeAxisPatch: async (_id: string, patch: object) => patch,
+        readSessionRuntimeProfiles: async () => ({ effective: {
+          agentKind: 'codex', model, providerId: 'openai', effort: 'high', fastMode: false,
+        } }),
+        markRemoteSettingPersistedInsideHandler: vi.fn(),
+        persistSessionFields: async (_id: string, patch: object) => { Object.assign(f.row, patch); },
+        getPendingCredentialSwitchHolder: () => null,
+        createSubscriptionFastPolicy: () => ({ isAllowed: () => true }),
+        log: f.log,
+      };
+      if (axis === 'effort') await createSetSessionEffort(axisPorts as never)(id, 'low');
+      else await createSetSessionFastMode(axisPorts as never)(id, true);
+      expect(f.pendingSwitches.get(id)).toMatchObject(axis === 'effort' ? { effort: 'low' } : { fastMode: true });
+    }
     const saved = await f.choices.read(id);
     sqlite.close();
     sqlite = new Database(file);
@@ -378,19 +412,17 @@ describe('remembering a local model', () => {
     } else {
       expect(saved).toMatchObject({ choice: { kind: 'manual', intent: {
         targetAgentKind: 'codex', targetAgentDeviceId: null, model, providerId: 'codex-target', runtimeSource: 'agent',
+        effort: axis === 'effort' ? 'low' : 'high', fastMode: axis === 'fast',
       } } });
       expect(f.pendingSwitches.get(id)).toMatchObject({ model, providerId: 'codex-target', runtimeSource: 'agent' });
       if (reason === 'model-group') expect(f.pendingSwitches.get(id)?.modelGroupPickedKey).toBe(pickedKey);
       options.busy = false;
       nativeBusy.mockReturnValue(false);
-      const selectSameAgentModel = createSelectSameAgentModel({
-        applySessionRuntimeSelection: (task, next, providerId, selection, internalOptions) =>
-          f.select(task, next, providerId, undefined, selection, internalOptions),
-      });
       await applyPendingAgentSwitchIfIdle({ pendingSwitches: f.pendingSwitches, getLiveSession: f.getSession,
         selectSameAgentModel, log: f.log } as unknown as MakerSessionAgentSwitchHandlerDeps, id);
       expect(f.pendingSwitches.get(id)).toBeUndefined();
       expect(f.row).toMatchObject({ model, providerId: 'codex-target', sdkSessionId: 'native-history' });
+      if (axis) expect(f.row).toMatchObject({ effort: axis === 'effort' ? 'low' : 'high', fastMode: axis === 'fast' });
       expect((await f.choices.read(id))?.choice.kind).toBe('applied');
       if (reason === 'model-group') expect((await f.choices.read(id))?.choice).toMatchObject({
         binding: { selection: { type: 'route', id: 'fixture-route' }, pickedKey },

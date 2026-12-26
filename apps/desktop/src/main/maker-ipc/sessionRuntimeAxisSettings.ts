@@ -337,7 +337,7 @@ export function createSetSessionEffort(ports: {
       }
       const userIntent = agentSwitchPending.get(sessionId);
       const resetRouteEffort = taskChoice && effort === '';
-      if (isUserPendingAgentSwitchIntent(userIntent)) {
+      if (userIntent?.rememberAgentSelection || isUserPendingAgentSwitchIntent(userIntent)) {
         if (resetRouteEffort) throwIpcError('PRECONDITION_FAILED', 'The selected route is no longer active');
         assertOwnerCurrent();
         assertSharedTaskCurrent.admit();
@@ -560,7 +560,7 @@ export function createSetSessionFastMode(ports: {
       const userIntent = agentSwitchPending.get(sessionId);
       const isFastAllowed = (target: { providerId?: string | null; agentDeviceId?: string | null }) =>
         !!target.agentDeviceId || createSubscriptionFastPolicy(sessionId, () => target.providerId).isAllowed();
-      if (!isUserPendingAgentSwitchIntent(userIntent) && await updateDeferredRouteFastMode?.(
+      if (!userIntent?.rememberAgentSelection && !isUserPendingAgentSwitchIntent(userIntent) && await updateDeferredRouteFastMode?.(
         sessionId, enabled, () => {
           assertOwnerCurrent();
           assertSharedTaskCurrent.admit();
@@ -574,7 +574,7 @@ export function createSetSessionFastMode(ports: {
       if (!isFastAllowed({ agentDeviceId: fastProfile?.agentDeviceId,
         providerId: fastProfile?.providerId ?? getSessionProvider(sessionId) })) enabled = false;
       if (enabled === 'ultrafast') {
-        const pendingSelection = isUserPendingAgentSwitchIntent(userIntent) ? userIntent : null;
+        const pendingSelection = userIntent?.rememberAgentSelection || isUserPendingAgentSwitchIntent(userIntent) ? userIntent : null;
         const targetAgentKind = pendingSelection?.targetAgentKind;
         if (targetAgentKind === 'acp') {
           throwIpcError('PRECONDITION_FAILED', 'Ultrafast is unavailable for the selected account and model');
@@ -602,7 +602,7 @@ export function createSetSessionFastMode(ports: {
         }
         assertOwnerCurrent();
       }
-      if (isUserPendingAgentSwitchIntent(userIntent)) {
+      if (userIntent?.rememberAgentSelection || isUserPendingAgentSwitchIntent(userIntent)) {
         assertOwnerCurrent();
         assertSharedTaskCurrent.admit();
         const result = await stagePendingUserRuntimeAxis(sessionId, userIntent, { fastMode: enabled }, assertOwnerCurrent);

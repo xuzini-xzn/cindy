@@ -915,7 +915,9 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         await agentSwitchPending.set(sessionId, intent, {
           beforeMutation: internalOptions.beforeMutation, assertSelectionCurrent: assertRuntimeOwnerCurrent,
         });
-        assertRuntimeOwnerCurrent();
+        if (supersededByOwnerBoundary() || agentSwitchPending.get(sessionId) !== intent) {
+          return { deferred: false, superseded: true };
+        }
         const generation = stageExplicitAgentSelection ? acceptSessionRuntimeMutation({
           sessionId, source: 'agent', deferred: true,
           profile: buildDeferredRuntimeSelectionProfile({

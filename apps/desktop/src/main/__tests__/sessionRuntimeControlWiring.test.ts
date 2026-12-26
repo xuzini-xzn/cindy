@@ -1319,7 +1319,7 @@ describe('session runtime control wiring', () => {
     expect(stage).toBeLessThan(body.indexOf('prepareModelWindowSwitch('));
     expect(stage).toBeLessThan(body.indexOf('applyRuntimeSetModelChange({'));
     const earlyStart = body.indexOf(
-      "if (internalOptions.source === 'user' && !internalOptions.applyingUserSelectionOnSend &&",
+      'const stagePendingSelection = async () => {',
     );
     expect(earlyStart).toBeGreaterThan(-1);
     const early = body.slice(earlyStart, body.indexOf('const axisPatch:', earlyStart));
@@ -1336,7 +1336,7 @@ describe('session runtime control wiring', () => {
   it('carries the Pi thinking intent through every staged selection replay', () => {
     const body = setModelSource();
     const earlyStart = body.indexOf(
-      "if (internalOptions.source === 'user' && !internalOptions.applyingUserSelectionOnSend &&",
+      'const stagePendingSelection = async () => {',
     );
     expect(earlyStart).toBeGreaterThan(-1);
     const early = body.slice(earlyStart, body.indexOf('const axisPatch:', earlyStart));
@@ -1423,7 +1423,9 @@ describe('session runtime control wiring', () => {
       expect(body).toContain('return withSendToSessionLock(sessionId');
       expect(body).toContain("runtimeStatus.status !== 'active' && runtimeStatus.status !== 'archived'");
       const archiveStart = body.indexOf("if (runtimeStatus.status === 'archived')");
-      expect(archiveStart).toBeGreaterThan(body.indexOf('if (isUserPendingAgentSwitchIntent(userIntent))'));
+      const pendingSelectionStart = body.indexOf('if (userIntent?.rememberAgentSelection || isUserPendingAgentSwitchIntent(userIntent))');
+      expect(pendingSelectionStart).toBeGreaterThan(-1);
+      expect(archiveStart).toBeGreaterThan(pendingSelectionStart);
       const archiveEnd = body.indexOf('const livePatch:', archiveStart);
       const archive = body.slice(archiveStart, archiveEnd);
       expect(archive).toContain(`await ${persist}();`);
