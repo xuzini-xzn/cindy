@@ -918,6 +918,7 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
         if (supersededByOwnerBoundary() || agentSwitchPending.get(sessionId) !== intent) {
           return { deferred: false, superseded: true };
         }
+        agentSwitchDeps.onPendingSwitchChanged?.(sessionId, projectPendingAgentSwitchIntent(intent));
         const generation = stageExplicitAgentSelection ? acceptSessionRuntimeMutation({
           sessionId, source: 'agent', deferred: true,
           profile: buildDeferredRuntimeSelectionProfile({
@@ -926,7 +927,6 @@ export function createHandleSetModel(bindPorts: () => SessionRuntimeSelectionPor
           }),
           ...(internalOptions.routeChangeAttribution ? { routeChangeAttribution: internalOptions.routeChangeAttribution } : {}),
         }) : undefined;
-        agentSwitchDeps.onPendingSwitchChanged?.(sessionId, projectPendingAgentSwitchIntent(intent));
         wakeSessionInputAfterCredentialSwitch(sessionId);
         const response = { deferred: true, superseded: false, pendingUntilSend: true,
           ...(generation !== undefined ? { generation } : {}) };

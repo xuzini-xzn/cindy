@@ -4,6 +4,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ScriptTarget, transpileModule } from 'typescript';
 import { openAcpSession, PiByomRouteAbsentError, type AcpLineTransport } from '@cindy/maker-core';
 import { createXdtHelperMcpServer } from '@cindy/mcps';
 import { BUNDLED_CATALOG, type Catalog, type CatalogModel, type ProviderView } from '@cindy/model-providers';
@@ -11,7 +12,8 @@ import { customProviders } from '../../localDb/schema.js';
 import * as databaseSchema from '../../localDb/schema.js';
 import { createSessionModelChoiceStore } from '../../localDb/sessionModelChoice.js';
 import * as ownerContext from '../../ownerContext.js';
-import { bindModelGroupSession } from '../../model-groups/sessionBindings.js';
+import { bindModelGroupSession, markModelGroupSessionTaskEffort, peekModelGroupSessionBinding } from '../../model-groups/sessionBindings.js';
+import { recoveryContext } from '../../model-groups/recoveryPick.js';
 import { ColdPiRehydrationError } from '../coldPiRehydrationFailure.js';
 import { createContextOverflowRollover } from '../contextOverflowRollover.js';
 import { _resetSessionLastLiveUsageForTests, forgetSessionLastLiveUsage, rememberSessionLastLiveUsage } from '../sessionLastLiveUsage.js';
@@ -34,6 +36,7 @@ import {
   clearSessionRuntimeControlState,
   getPendingSessionRuntimeMutation,
   getSessionRuntimeControlSnapshot,
+  recordUserSessionRuntimeMutation,
 } from '../sessionRuntimeControl.js';
 import { createSessionRuntimeFallback, type FallbackRouteProfile } from '../sessionRuntimeFallback.js';
 import { createPendingSessionRuntimeControlSettlement } from '../pendingSessionRuntimeControlSettlement.js';
@@ -135,6 +138,7 @@ async function selectPoolModel(
   const choices = options.choices ?? testModelChoiceStore(() => 'fixture-owner');
   const { createCanApplyAutomaticRuntimeSelection } = await import('../sessionRuntimeSelectionLanding.js');
   const pendingSwitches = createPendingAgentSwitchRegistry(choices);
+  const agentSwitchDeps: Partial<MakerSessionAgentSwitchHandlerDeps> = {};
   const select = createHandleSetModel(() => ({
     markRemoteSettingPersistedInsideHandler: vi.fn(),
     maker: {
@@ -142,7 +146,7 @@ async function selectPoolModel(
       listActiveSessions: () => active ? [active] : [],
     },
     needsSubscriptionAccountHandoff,
-    agentSwitchPending: pendingSwitches, agentSwitchDeps: {}, log,
+    agentSwitchPending: pendingSwitches, agentSwitchDeps, log,
     canApplyAutomaticRuntimeSelection: createCanApplyAutomaticRuntimeSelection({ agentSwitchPending: pendingSwitches }),
     assertReviewSettingsUnlocked: vi.fn(), assertModelRouteUsable: vi.fn(),
     captureSharedTaskSettingGuard: () => createSharedTaskSettingGuard(undefined, id, { admitted: false }),
@@ -170,7 +174,7 @@ async function selectPoolModel(
     orderBy: () => ({ limit: async () => options.switchBoundary ? [options.switchBoundary] : [] }),
   }) }) }) } } as never, 'fixture-owner');
   setSessionProvider(id, 'openai');
-  return { select, pendingSwitches, needsSubscriptionAccountHandoff, requiresCodexThreadHostTransfer, getSession: () => active,
+  return { select, pendingSwitches, agentSwitchDeps, needsSubscriptionAccountHandoff, requiresCodexThreadHostTransfer, getSession: () => active,
     catalog, row, live, log, resolveWindow, closeSession, rehydrate, prepareModelWindowSwitch, choices,
     stage: (configStaged: boolean) => select(id, target, 'openai', undefined, undefined,
       { source: 'user', configStaged }),
@@ -310,11 +314,12 @@ describe('Pi model changes under the session lock', () => {
 describe('remembering a local model', () => {
   it.each([
     ...(['explicit', 'model-group', 'fallback'] as const).flatMap(reason =>
-      (['tracker', 'native', 'late-native'] as const).map(busy => ({ reason, busy, axis: undefined as 'effort' | 'fast' | undefined }))),
+      (['tracker', 'native', 'late-native'] as const).map(busy => ({ reason, busy, axis: undefined as 'effort' | 'fast' | undefined, productionCallback: false }))),
     ...(['explicit', 'model-group'] as const).flatMap(reason =>
-      (['effort', 'fast'] as const).map(axis => ({ reason, busy: 'tracker' as const, axis }))),
+      (['effort', 'fast'] as const).map(axis => ({ reason, busy: 'tracker' as const, axis, productionCallback: false }))),
+    ...(['explicit', 'model-group'] as const).map(reason => ({ reason, busy: 'tracker' as const, axis: undefined, productionCallback: true })),
   ])(
-    'restores a busy Codex tool choice only when explicit ($reason, $busy, $axis)', async ({ reason, busy, axis }) => {
+    'restores a busy Codex tool choice only when explicit ($reason, $busy, $axis, callback=$productionCallback)', async ({ reason, busy, axis, productionCallback }) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-pending-restart-'));
     const file = path.join(directory, 'sessions.db');
     let sqlite = new Database(file);
@@ -322,7 +327,7 @@ describe('remembering a local model', () => {
     sqlite.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT, pending_model_choice TEXT, scheduled_model_baseline TEXT); INSERT INTO sessions (id, status) VALUES ('pi-pool-window', 'active')");
     const store = createSessionModelChoiceStore(() => ({ drizzle: drizzle(sqlite, { schema: databaseSchema }) }));
     const choices = { ...store, scopeKey: () => 'fixture-owner', land: store.commit };
-    if (reason === 'model-group') {
+    if (reason === 'model-group' || productionCallback) {
       const owner = vi.spyOn(ownerContext, 'activeDataOwnerId').mockReturnValue('fixture-owner');
       const ownerPath = vi.spyOn(ownerContext, 'ownerScopedPath').mockImplementation((...parts) => path.join(directory, ...parts));
       onTestFinished(() => { owner.mockRestore(); ownerPath.mockRestore(); });
@@ -332,6 +337,17 @@ describe('remembering a local model', () => {
     const nativeBusy = vi.spyOn(f.live, 'isTurnRunning').mockReturnValue(busy !== 'tracker');
     if (busy === 'late-native') nativeBusy.mockReturnValueOnce(false);
     const { id } = f.row;
+    if (productionCallback) {
+      const source = fs.readFileSync(new URL('../register.ts', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
+      const start = source.indexOf('    onPendingSwitchChanged:', source.indexOf('const agentSwitchDeps:'));
+      const end = source.indexOf('    onUserRouteSelectionLanded:', start);
+      const compiled = transpileModule(`return ({${source.slice(start, end)}}).onPendingSwitchChanged;`, {
+        compilerOptions: { target: ScriptTarget.ES2022 },
+      }).outputText;
+      f.agentSwitchDeps.onPendingSwitchChanged = new Function('recordUserSessionRuntimeMutation',
+        'broadcastSessionPatched', 'peekModelGroupSessionBinding', 'broadcastSessionRuntimeProjection', compiled)(
+        recordUserSessionRuntimeMutation, vi.fn(), peekModelGroupSessionBinding, vi.fn(async () => {}));
+    }
     const model = 'gpt-5.4';
     Object.assign(f.row, { agentKind: 'codex', model, contextTokens: 100 });
     Object.assign(f.live, { agentKind: 'codex', model });
@@ -345,7 +361,14 @@ describe('remembering a local model', () => {
         f.select(task, next, providerId, undefined, selection, internalOptions);
     const selectSameAgentModel = createSelectSameAgentModel({ applySessionRuntimeSelection });
     const writer = createSessionControlRuntimeWriter({
-      agentSwitchPending: f.pendingSwitches, agentSwitchDeps: {},
+      agentSwitchPending: f.pendingSwitches, agentSwitchDeps: {
+        ...f.agentSwitchDeps, getSessionRow: async () => f.row, getLiveSession: f.getSession,
+        pendingSwitches: f.pendingSwitches, selectSameAgentModel, log: f.log,
+      },
+      assertModelRouteUsable: vi.fn(async () => undefined),
+      getDesktopProviderService: () => ({ listProviders: async () => f.catalog.providers }),
+      readUsableAgentDeviceProviders: vi.fn(async () => []),
+      shouldApplyExclusiveProviderRerouteLive: () => false,
       keepSessionTaskChoice: vi.fn(async () => {}),
       readSessionRuntimeProfiles: async () => ({
         effective: { agentKind: 'codex', model, providerId: 'openai', effort: 'high', fastMode: false },
@@ -360,16 +383,26 @@ describe('remembering a local model', () => {
         routeChangeAttribution: { by: 'agent', reason: 'fallback' },
       })).resolves.toMatchObject({ deferred: true, generation: 1 });
     } else {
-      await expect(writer({ targetSessionId: id, expectedGeneration: 0,
+      const result = await writer({ targetSessionId: id, expectedGeneration: 0,
         patch: { model, providerId: 'codex-target', effort: 'high', fastMode: false },
         ...(reason === 'model-group' ? { preserveModelGroupBinding: true, modelGroupPickedKey: pickedKey } : {}),
-      })).resolves.toMatchObject({ ok: true, status: 'deferred', generation: 1,
+      });
+      expect(result).toMatchObject({ ok: true, status: 'deferred', generation: productionCallback ? 2 : 1,
         pendingMutation: { profile: { providerId: 'codex-target' } } });
+      if (productionCallback && result.ok) {
+        expect(result.generation).toBe(getSessionRuntimeControlSnapshot(id).generation);
+        expect(getSessionRuntimeControlSnapshot(id).pending).toMatchObject({ profile: { providerId: 'codex-target' } });
+        const followup = await writer({ targetSessionId: id, expectedGeneration: result.generation,
+          patch: { effort: 'high' } });
+        expect(followup).toMatchObject({ ok: true, status: 'deferred', pendingMutation: { profile: { providerId: 'codex-target' } } });
+        if (followup.ok) expect(followup.generation).toBe(getSessionRuntimeControlSnapshot(id).generation);
+      }
     }
     expect(f.row.providerId).toBe('openai');
     if (reason === 'model-group') {
       expect(bindModelGroupSession(id, { type: 'route', id: 'fixture-route' }, pickedKey, Date.now(), {
         manualChoiceRevision: pendingModelGroupChoiceRevision(f.pendingSwitches.get(id), pickedKey),
+        taskEffort: true, taskEffortLevel: 'high',
       })).toBe(true);
     }
     if (axis) {
@@ -393,12 +426,17 @@ describe('remembering a local model', () => {
         markRemoteSettingPersistedInsideHandler: vi.fn(),
         persistSessionFields: async (_id: string, patch: object) => { Object.assign(f.row, patch); },
         getPendingCredentialSwitchHolder: () => null,
+        rememberTaskEffort: vi.fn(async (sessionId: string, effort: string) => {
+          if (reason === 'model-group') markModelGroupSessionTaskEffort(sessionId, effort);
+        }),
         createSubscriptionFastPolicy: () => ({ isAllowed: () => true }),
         log: f.log,
       };
-      if (axis === 'effort') await createSetSessionEffort(axisPorts as never)(id, 'low');
+      if (axis === 'effort') await createSetSessionEffort(axisPorts as never)(id, 'low', true);
       else await createSetSessionFastMode(axisPorts as never)(id, true);
       expect(f.pendingSwitches.get(id)).toMatchObject(axis === 'effort' ? { effort: 'low' } : { fastMode: true });
+      if (axis === 'effort') expect(axisPorts.rememberTaskEffort).toHaveBeenCalledExactlyOnceWith(id, 'low');
+      if (axis === 'effort' && reason === 'model-group') expect(peekModelGroupSessionBinding(id)?.taskEffortLevel).toBe('low');
     }
     const saved = await f.choices.read(id);
     sqlite.close();
@@ -425,8 +463,12 @@ describe('remembering a local model', () => {
       if (axis) expect(f.row).toMatchObject({ effort: axis === 'effort' ? 'low' : 'high', fastMode: axis === 'fast' });
       expect((await f.choices.read(id))?.choice.kind).toBe('applied');
       if (reason === 'model-group') expect((await f.choices.read(id))?.choice).toMatchObject({
-        binding: { selection: { type: 'route', id: 'fixture-route' }, pickedKey },
+        binding: { selection: { type: 'route', id: 'fixture-route' }, pickedKey,
+          options: { taskEffort: true, taskEffortLevel: axis === 'effort' ? 'low' : 'high' } },
       });
+      if (axis === 'effort' && reason === 'model-group') {
+        expect(recoveryContext(peekModelGroupSessionBinding(id), { effort: 'high' })).toMatchObject({ effort: 'low', taskEffort: true });
+      }
     }
   });
 

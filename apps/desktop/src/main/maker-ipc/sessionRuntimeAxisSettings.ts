@@ -342,6 +342,10 @@ export function createSetSessionEffort(ports: {
         assertOwnerCurrent();
         assertSharedTaskCurrent.admit();
         const result = await stagePendingUserRuntimeAxis(sessionId, userIntent, { effort }, assertOwnerCurrent);
+        if (taskChoice && !('superseded' in result && result.superseded)) {
+          assertOwnerCurrent();
+          await rememberTaskEffort?.(sessionId, effort);
+        }
         if (remoteResponse) markRemoteSettingPersistedInsideHandler(remoteResponse);
         return remoteResponse ?? result;
       }
