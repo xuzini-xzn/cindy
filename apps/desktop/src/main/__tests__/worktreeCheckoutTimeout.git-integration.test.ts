@@ -28,6 +28,7 @@ import * as commands from '../worktree/gitExec';
 import * as store from '../worktree/worktreeStore';
 import * as leases from '../worktree/runtimeLeases';
 import * as operation from '../utils/operationBudget';
+import * as queues from '../worktree/worktreeConcurrency';
 
 const exec = promisify(execFile);
 let repo: string;
@@ -241,4 +242,49 @@ it.each(['read', 'hook'])('does not retry after unconfirmed %s cleanup and metad
   } finally {
     for (const lease of held) await leases.releaseWorktreeRuntimeLease(lease);
   }
+});
+
+it.each(['queue', 'git'])('allows retry after confirmed cancellation during %s and metadata reload', async phase => {
+  const tree = await cleanPendingTree();
+  const head = (await git(tree, 'rev-parse', 'HEAD')).stdout.trim();
+  state.registry.set(sessionId, { ...state.registry.get(sessionId)!, checkoutTimeoutRecovery: { generation: 'first', head, checkoutFlag: '1' } });
+  recordBackgroundCheckoutFailure(sessionId, new commands.GitExecError({ args: ['checkout'], exitCode: null, stdout: '', stderr: '', timedOut: true }));
+  const controller = new AbortController();
+  if (phase === 'queue') vi.spyOn(queues, 'withCheckoutQueue').mockImplementationOnce(async () => {
+    controller.abort(new Error('cancelled'));
+    throw controller.signal.reason;
+  });
+  const run = commands.gitExec;
+  let completed = 0;
+  vi.spyOn(commands, 'gitExec').mockImplementation(async (args, cwd, options) => {
+    const result = await run(args, cwd, options);
+    completed += 1;
+    if (phase === 'git' && !controller.signal.aborted) controller.abort(new Error('cancelled'));
+    return result;
+  });
+  await expect(ensureBackgroundCheckoutReady(sessionId, controller.signal)).rejects.toThrow('cancelled');
+  expect(completed).toBe(phase === 'queue' ? 0 : 1);
+  expect(state.registry.get(sessionId)?.backgroundCheckoutPending).toBe(true);
+  expect(state.registry.get(sessionId)?.checkoutTimeoutRecovery?.retryBlocked).not.toBe(true);
+  const saved = JSON.stringify([...state.registry]);
+  _resetInMemoryBackgroundCheckoutStateForTests();
+  state.registry.clear();
+  for (const [id, meta] of JSON.parse(saved)) state.registry.set(id, meta);
+  await ensureBackgroundCheckoutReady(sessionId);
+  expect(state.registry.get(sessionId)).not.toHaveProperty('backgroundCheckoutPending');
+});
+
+it.each(['owner', 'generation'])('keeps the retry marker if %s changes during cancellation', async changed => {
+  await cleanPendingTree();
+  recordBackgroundCheckoutFailure(sessionId, new commands.GitExecError({ args: ['checkout'], exitCode: null, stdout: '', stderr: '', timedOut: true }));
+  const controller = new AbortController();
+  vi.spyOn(queues, 'withCheckoutQueue').mockImplementationOnce(async () => {
+    if (changed === 'owner') vi.spyOn(store, 'captureOwnerStamp').mockReturnValue({ dataOwnerId: 'fixture-owner', ownerGeneration: 2 });
+    else state.registry.set(sessionId, { ...state.registry.get(sessionId)!, generation: 'replacement' });
+    controller.abort(new Error('cancelled'));
+    throw controller.signal.reason;
+  });
+  await expect(ensureBackgroundCheckoutReady(sessionId, controller.signal)).rejects.toThrow();
+  expect(state.registry.get(sessionId)?.checkoutTimeoutRecovery?.retryBlocked).toBe(true);
+  if (changed === 'generation') expect(state.registry.get(sessionId)?.generation).toBe('replacement');
 });

@@ -1444,8 +1444,7 @@ async function retryBackgroundCheckout(
 ): Promise<boolean> {
   const owner = store.captureOwnerStamp();
   if (meta.ownerStamp && meta.ownerStamp.dataOwnerId !== owner.dataOwnerId) return false;
-  const assertCurrent = () => {
-    signal?.throwIfAborted();
+  const assertOwnership = () => {
     options.assertWriteAllowed?.();
     const current = store.captureOwnerStamp();
     if (current.dataOwnerId !== owner.dataOwnerId || current.ownerGeneration !== owner.ownerGeneration) {
@@ -1456,6 +1455,10 @@ async function retryBackgroundCheckout(
       || latest.baseRepo !== meta.baseRepo || latest.ownerStamp?.dataOwnerId !== meta.ownerStamp?.dataOwnerId) {
       throw new Error('Worktree generation changed before background checkout retry');
     }
+  };
+  const assertCurrent = () => {
+    signal?.throwIfAborted();
+    assertOwnership();
   };
   return withWorktreeResourceLock(meta.path, async () => {
     const latest = readAfterWait(meta.sessionId, options);
@@ -1472,8 +1475,8 @@ async function retryBackgroundCheckout(
     if (!lease) return false;
     let release = true;
     let timeoutRetryMarked = false;
-    const publish = (next: WorktreeMeta) => store.set(meta.sessionId, next, assertCurrent, {
-      owner, expectedGeneration: generation, syncDb: false, assertWriteAllowed: assertCurrent,
+    const publish = (next: WorktreeMeta, guard = assertCurrent) => store.set(meta.sessionId, next, guard, {
+      owner, expectedGeneration: generation, syncDb: false, assertWriteAllowed: guard,
     });
     try {
       const checkoutFlag = checkoutTimeoutHookFlag(latest, failure);
@@ -1505,7 +1508,7 @@ async function retryBackgroundCheckout(
         release = false;
         quarantineGitDirectory(meta.path);
         recordBackgroundCheckoutFailure(meta.sessionId, error);
-      } else if (timeoutRetryMarked) await publish(latest);
+      } else if (timeoutRetryMarked) await publish(latest, assertOwnership);
       throw error;
     } finally {
       if (release) await releaseWorktreeRuntimeLease(lease);
