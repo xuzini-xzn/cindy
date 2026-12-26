@@ -754,15 +754,16 @@ async function checkoutRemainingPaths(
     const { stdout } = await gitExec(['rev-parse', '--verify', 'HEAD'], worktreePath, options);
     const head = stdout.trim();
     const checkoutFlag = backgroundCheckout && precheckedPaths.length === 0 ? '1' : '0';
+    const hookOptions = backgroundCheckout && precheckedPaths.length === 0 ? { ...options, enableLongPaths: true } : options;
     if (backgroundCheckout && precheckedPaths.length === 0) {
       try {
-        await gitExec(['hook', 'run', '--ignore-missing', 'post-index-change', '--', '1', '0'], worktreePath, options);
+        await gitExec(['hook', 'run', '--ignore-missing', 'post-index-change', '--', '1', '0'], worktreePath, hookOptions);
       } catch (error) {
         if (!(error instanceof GitExecError) || error.exitCode === null || error.timedOut || error.aborted || error.cleanupUnconfirmed) throw error;
         log.warn('[worktree] post-index-change hook exited unsuccessfully:', error.exitCode);
       }
     }
-    await gitExec(['hook', 'run', '--ignore-missing', 'post-checkout', '--', head, head, checkoutFlag], worktreePath, options);
+    await gitExec(['hook', 'run', '--ignore-missing', 'post-checkout', '--', head, head, checkoutFlag], worktreePath, hookOptions);
   }
 }
 

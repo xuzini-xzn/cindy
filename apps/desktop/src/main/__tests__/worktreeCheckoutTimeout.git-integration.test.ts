@@ -204,6 +204,24 @@ it.each([0, 7])('replays post-index-change on the published index and preserves 
   expect(await notification(state.registry.get(sessionId)!.path)).toBe(native);
 });
 
+it.runIf(process.platform === 'win32').each(['post-index-change', 'post-checkout'])('preserves native Windows long-path configuration for %s', async hook => {
+  await git(repo, 'config', 'core.longpaths', 'false');
+  const control = path.join(state.root, 'control');
+  await git(repo, 'worktree', 'add', '--no-checkout', '-b', 'control', control, 'HEAD');
+  await fs.writeFile(path.join(repo, '.git', 'hooks', hook), [
+    '#!/bin/sh', 'marker=$(git rev-parse --git-path hook-longpaths) || exit 1',
+    'git config --bool core.longpaths > "$marker"',
+  ].join('\n') + '\n', { mode: 0o755 });
+  await commands.gitExec(['checkout', '--progress', '--no-recurse-submodules', '--force', 'HEAD'], control, { enableLongPaths: true });
+  const configuration = async (cwd: string) => fs.readFile((await git(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'hook-longpaths')).stdout.trim(), 'utf8');
+  const native = await configuration(control);
+  expect(native).toBe('true\n');
+  expect((await createWorktree({ sessionId, baseRepo: repo, name: 'hook-config', sourceBranch: 'main' })).ok).toBe(true);
+  await awaitBackgroundCheckout(sessionId);
+  await ensureBackgroundCheckoutReady(sessionId);
+  expect(await configuration(state.registry.get(sessionId)!.path)).toBe(native);
+});
+
 it.each(['timedOut', 'aborted', 'cleanupUnconfirmed'] as const)('does not ignore post-index-change %s failures', async failureKind => {
   const acquire = leases.acquireWorktreeRuntimeLease;
   const held: leases.WorktreeRuntimeLease[] = [];
