@@ -309,6 +309,7 @@ export function createSessionControlRuntimeWriter<Kind extends EngineKind = Agen
             routeExplicit,
             ...(preserveModelGroupBinding ? { persistRoute: true } : {}),
             ...(keepModelGroupBinding ? { preserveModelGroupBinding: true } : {}),
+            ...(modelGroupPickedKey ? { modelGroupPickedKey } : {}),
             routeChangeAttribution: { by: 'agent', reason: 'explicit' },
           },
         );
@@ -384,6 +385,7 @@ export function createSessionControlRuntimeWriter<Kind extends EngineKind = Agen
           routeExplicit,
           ...(preserveModelGroupBinding ? { persistRoute: true } : {}),
           ...(keepModelGroupBinding ? { preserveModelGroupBinding: true } : {}),
+          ...(modelGroupPickedKey ? { modelGroupPickedKey } : {}),
           routeChangeAttribution: { by: 'agent', reason: 'explicit' },
         },
       );

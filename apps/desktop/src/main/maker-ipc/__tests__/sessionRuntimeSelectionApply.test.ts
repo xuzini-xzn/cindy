@@ -1,8 +1,17 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { openAcpSession, PiByomRouteAbsentError, type AcpLineTransport } from '@cindy/maker-core';
 import { createXdtHelperMcpServer } from '@cindy/mcps';
 import { BUNDLED_CATALOG, type Catalog, type CatalogModel, type ProviderView } from '@cindy/model-providers';
 import { customProviders } from '../../localDb/schema.js';
+import * as databaseSchema from '../../localDb/schema.js';
+import { createSessionModelChoiceStore } from '../../localDb/sessionModelChoice.js';
+import * as ownerContext from '../../ownerContext.js';
+import { bindModelGroupSession } from '../../model-groups/sessionBindings.js';
 import { ColdPiRehydrationError } from '../coldPiRehydrationFailure.js';
 import { createContextOverflowRollover } from '../contextOverflowRollover.js';
 import { _resetSessionLastLiveUsageForTests, forgetSessionLastLiveUsage, rememberSessionLastLiveUsage } from '../sessionLastLiveUsage.js';
@@ -17,6 +26,7 @@ import { clearCurrentDbClient, setCurrentDbClient } from '../../localDb/client/c
 import {
   applyPendingAgentSwitchIfIdle,
   createPendingAgentSwitchRegistry,
+  pendingModelGroupChoiceRevision,
   type MakerSessionAgentSwitchHandlerDeps,
 } from '../sessionAgentSwitchHandler.js';
 import { createSharedTaskSettingGuard } from '../sharedTaskSetting.js';
@@ -89,7 +99,8 @@ function pooledCatalog(): Catalog {
 async function selectPoolModel(
   action: 'hot' | 'rebuild',
   origin: 'owner' | 'local' = 'owner',
-  options: { cold?: boolean; finalWindow?: number; switchBoundary?: object; sessionBudget?: number } = {},
+  options: { cold?: boolean; busy?: boolean; choices?: ReturnType<typeof testModelChoiceStore>;
+    finalWindow?: number; switchBoundary?: object; sessionBudget?: number } = {},
 ) {
   const catalog = pooledCatalog();
   const id = 'pi-pool-window';
@@ -120,7 +131,7 @@ async function selectPoolModel(
   const closeSession = vi.fn(async () => { active = undefined; });
   const requiresCodexThreadHostTransfer = vi.fn(async () => false);
   const needsSubscriptionAccountHandoff = vi.fn(async () => false);
-  const choices = testModelChoiceStore(() => 'fixture-owner');
+  const choices = options.choices ?? testModelChoiceStore(() => 'fixture-owner');
   const { createCanApplyAutomaticRuntimeSelection } = await import('../sessionRuntimeSelectionLanding.js');
   const pendingSwitches = createPendingAgentSwitchRegistry(choices);
   const select = createHandleSetModel(() => ({
@@ -134,17 +145,21 @@ async function selectPoolModel(
     canApplyAutomaticRuntimeSelection: createCanApplyAutomaticRuntimeSelection({ agentSwitchPending: pendingSwitches }),
     assertReviewSettingsUnlocked: vi.fn(), assertModelRouteUsable: vi.fn(),
     captureSharedTaskSettingGuard: () => createSharedTaskSettingGuard(undefined, id, { admitted: false }),
-    getSessionDbAgentKind: () => row.agentKind, isSessionInTurn: () => false,
+    getSessionDbAgentKind: () => row.agentKind, isSessionInTurn: () => options.busy === true,
     getCodexProxyAuthInjectionState: () => null,
     readStoredSessionContextWindowBudget: async () => options.sessionBudget ?? null,
     resolveConfiguredContextWindow: resolveWindow,
     getDesktopProviderService: () => ({ listProviders: async () => catalog.providers }),
     localModelWindowSwitchErrorCode: (code: string) => isDeviceLinkInvoke() ? 'PRECONDITION_FAILED' : code,
     clearPendingCredentialSwitchForSession: vi.fn(), wakeSessionInputAfterCredentialSwitch: vi.fn(),
+    registerPendingCredentialSwitchForSession: vi.fn(async () => {}),
     getPendingCredentialSwitchTarget: vi.fn(), recordSessionContextSnapshot: vi.fn(async () => {}),
     rehydrateColdPiRuntimeForWindowVerification: rehydrate,
     contextOverflowRolloverHolder: { prepareModelWindowSwitch },
-    persistSessionFields: async (_id: string, patch: object) => { Object.assign(row, patch); },
+    persistSessionFields: async (_id: string, patch: object, commit?: { modelChoiceCommit?: Parameters<typeof choices.land>[1] }) => {
+      if (commit?.modelChoiceCommit) await choices.land(_id, commit.modelChoiceCommit);
+      Object.assign(row, patch);
+    },
     updateScheduledPreference: vi.fn(async () => {}), broadcastSessionPatched: vi.fn(),
     broadcastSessionRuntimeProjection: vi.fn(async () => {}),
     reconcileBotModelRoute: { acceptTaskChoice: vi.fn(async () => {}) },
@@ -292,6 +307,97 @@ describe('Pi model changes under the session lock', () => {
 });
 
 describe('remembering a local model', () => {
+  it.each((['explicit', 'model-group', 'fallback'] as const).flatMap(reason =>
+    (['tracker', 'native', 'late-native'] as const).map(busy => ({ reason, busy }))))(
+    'restores a busy Codex tool choice only when explicit ($reason, $busy)', async ({ reason, busy }) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-pending-restart-'));
+    const file = path.join(directory, 'sessions.db');
+    let sqlite = new Database(file);
+    onTestFinished(() => { sqlite.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+    sqlite.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT, pending_model_choice TEXT, scheduled_model_baseline TEXT); INSERT INTO sessions (id, status) VALUES ('pi-pool-window', 'active')");
+    const store = createSessionModelChoiceStore(() => ({ drizzle: drizzle(sqlite, { schema: databaseSchema }) }));
+    const choices = { ...store, scopeKey: () => 'fixture-owner', land: store.commit };
+    if (reason === 'model-group') {
+      const owner = vi.spyOn(ownerContext, 'activeDataOwnerId').mockReturnValue('fixture-owner');
+      const ownerPath = vi.spyOn(ownerContext, 'ownerScopedPath').mockImplementation((...parts) => path.join(directory, ...parts));
+      onTestFinished(() => { owner.mockRestore(); ownerPath.mockRestore(); });
+    }
+    const options = { busy: busy === 'tracker', choices };
+    const f = await selectPoolModel('hot', 'local', options);
+    const nativeBusy = vi.spyOn(f.live, 'isTurnRunning').mockReturnValue(busy !== 'tracker');
+    if (busy === 'late-native') nativeBusy.mockReturnValueOnce(false);
+    const { id } = f.row;
+    const model = 'gpt-5.4';
+    Object.assign(f.row, { agentKind: 'codex', model, contextTokens: 100 });
+    Object.assign(f.live, { agentKind: 'codex', model });
+    const provider = f.catalog.providers.find(item => item.id === 'openai')!;
+    Object.assign(provider, { connected: true });
+    provider.models.codex = [{ id: model, name: model, contextWindow: 250_000, efforts: ['high'], defaultEffort: 'high' }];
+    f.catalog.providers.push({ ...provider, id: 'codex-target' });
+    const pickedKey = ['codex', 'codex-target', model].join('\0');
+    const applySessionRuntimeSelection: Parameters<typeof createSessionControlRuntimeWriter>[0]['applySessionRuntimeSelection'] =
+      (task, next, providerId, selection, internalOptions) =>
+        f.select(task, next, providerId, undefined, selection, internalOptions);
+    const writer = createSessionControlRuntimeWriter({
+      agentSwitchPending: f.pendingSwitches, agentSwitchDeps: {},
+      keepSessionTaskChoice: vi.fn(async () => {}),
+      readSessionRuntimeProfiles: async () => ({
+        effective: { agentKind: 'codex', model, providerId: 'openai', effort: 'high', fastMode: false },
+        control: getSessionRuntimeControlSnapshot(id),
+      }),
+      applySessionRuntimeSelection,
+      runtimeSelectionRequiresModelWindowConfirmation: () => false,
+    } as unknown as Parameters<typeof createSessionControlRuntimeWriter>[0]);
+    if (reason === 'fallback') {
+      await expect(f.select(id, model, 'codex-target', undefined, { effort: 'high', fastMode: false }, {
+        source: 'fallback', deferWhileRunning: true, routeExplicit: true,
+        routeChangeAttribution: { by: 'agent', reason: 'fallback' },
+      })).resolves.toMatchObject({ deferred: true, generation: 1 });
+    } else {
+      await expect(writer({ targetSessionId: id, expectedGeneration: 0,
+        patch: { model, providerId: 'codex-target', effort: 'high', fastMode: false },
+        ...(reason === 'model-group' ? { preserveModelGroupBinding: true, modelGroupPickedKey: pickedKey } : {}),
+      })).resolves.toMatchObject({ ok: true, status: 'deferred', generation: 1,
+        pendingMutation: { profile: { providerId: 'codex-target' } } });
+    }
+    expect(f.row.providerId).toBe('openai');
+    if (reason === 'model-group') {
+      expect(bindModelGroupSession(id, { type: 'route', id: 'fixture-route' }, pickedKey, Date.now(), {
+        manualChoiceRevision: pendingModelGroupChoiceRevision(f.pendingSwitches.get(id), pickedKey),
+      })).toBe(true);
+    }
+    const saved = await f.choices.read(id);
+    sqlite.close();
+    sqlite = new Database(file);
+    clearSessionRuntimeControlState(id);
+    f.pendingSwitches.forget(id);
+    await f.pendingSwitches.restore?.(id);
+    if (reason === 'fallback') {
+      expect(saved).toBeNull();
+      expect(f.pendingSwitches.get(id)).toBeUndefined();
+    } else {
+      expect(saved).toMatchObject({ choice: { kind: 'manual', intent: {
+        targetAgentKind: 'codex', targetAgentDeviceId: null, model, providerId: 'codex-target', runtimeSource: 'agent',
+      } } });
+      expect(f.pendingSwitches.get(id)).toMatchObject({ model, providerId: 'codex-target', runtimeSource: 'agent' });
+      if (reason === 'model-group') expect(f.pendingSwitches.get(id)?.modelGroupPickedKey).toBe(pickedKey);
+      options.busy = false;
+      nativeBusy.mockReturnValue(false);
+      const selectSameAgentModel = createSelectSameAgentModel({
+        applySessionRuntimeSelection: (task, next, providerId, selection, internalOptions) =>
+          f.select(task, next, providerId, undefined, selection, internalOptions),
+      });
+      await applyPendingAgentSwitchIfIdle({ pendingSwitches: f.pendingSwitches, getLiveSession: f.getSession,
+        selectSameAgentModel, log: f.log } as unknown as MakerSessionAgentSwitchHandlerDeps, id);
+      expect(f.pendingSwitches.get(id)).toBeUndefined();
+      expect(f.row).toMatchObject({ model, providerId: 'codex-target', sdkSessionId: 'native-history' });
+      expect((await f.choices.read(id))?.choice.kind).toBe('applied');
+      if (reason === 'model-group') expect((await f.choices.read(id))?.choice).toMatchObject({
+        binding: { selection: { type: 'route', id: 'fixture-route' }, pickedKey },
+      });
+    }
+  });
+
   it.each(['explicit', 'fallback'] as const)('remembers a same-provider Claude model only for an applied tool choice (%s)', async reason => {
     const f = await selectPoolModel('hot', 'local');
     const { id } = f.row;
