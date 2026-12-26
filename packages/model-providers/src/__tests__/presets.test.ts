@@ -46,7 +46,7 @@ it('keeps the TrustedRouter discovery preset when the server directory omits it'
     name: 'TrustedRouter',
     docsUrl: 'https://trustedrouter.com/docs/agent-setup',
     runtimes: {
-      'claude-code': { baseUrl, modelsUrl, wireProtocol: 'openai-chat', models: [] },
+      'claude-code': { baseUrl, modelsUrl, wireProtocol: 'openai-responses', models: [] },
       codex: { baseUrl, modelsUrl, wireProtocol: 'openai-responses', models: [] },
       pi: { baseUrl, modelsUrl, wireProtocol: 'openai-chat', models: [] },
     },
