@@ -42,6 +42,7 @@ beforeEach(async () => {
   repo = path.join(state.root, 'repo');
   await fs.mkdir(repo);
   await git(repo, 'init', '-b', 'main');
+  await fs.mkdir(path.join(repo, '.git', 'hooks'), { recursive: true });
   await git(repo, 'config', 'user.name', 'Fixture');
   await git(repo, 'config', 'user.email', 'fixture@example.invalid');
   await fs.writeFile(path.join(repo, 'file.txt'), 'contents\n');
@@ -241,4 +242,22 @@ it.each(['read', 'hook'])('does not retry after unconfirmed %s cleanup and metad
   } finally {
     for (const lease of held) await leases.releaseWorktreeRuntimeLease(lease);
   }
+});
+
+it('rolls back retryBlocked after cancellation so a later retry still recovers', async () => {
+  const tree = await cleanPendingTree();
+  const head = (await git(tree, 'rev-parse', 'HEAD')).stdout.trim();
+  state.registry.set(sessionId, { ...state.registry.get(sessionId)!, checkoutTimeoutRecovery: { generation: 'first', head, checkoutFlag: '1' } });
+  const controller = new AbortController();
+  const setMeta = store.set;
+  vi.spyOn(store, 'set').mockImplementationOnce(async (id, meta, guard, options) => {
+    await setMeta(id, meta, guard, options);
+    controller.abort(new Error('user-stopped'));
+  });
+  await expect(ensureBackgroundCheckoutReady(sessionId, controller.signal)).rejects.toThrow('user-stopped');
+  expect(state.registry.get(sessionId)?.checkoutTimeoutRecovery?.retryBlocked).toBeUndefined();
+  expect(state.registry.get(sessionId)?.backgroundCheckoutPending).toBe(true);
+  await ensureBackgroundCheckoutReady(sessionId);
+  expect(state.registry.get(sessionId)).not.toHaveProperty('backgroundCheckoutPending');
+  expect(state.registry.get(sessionId)).not.toHaveProperty('checkoutTimeoutRecovery');
 });

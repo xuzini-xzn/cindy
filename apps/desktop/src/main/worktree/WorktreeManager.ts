@@ -1444,8 +1444,7 @@ async function retryBackgroundCheckout(
 ): Promise<boolean> {
   const owner = store.captureOwnerStamp();
   if (meta.ownerStamp && meta.ownerStamp.dataOwnerId !== owner.dataOwnerId) return false;
-  const assertCurrent = () => {
-    signal?.throwIfAborted();
+  const assertOwnerAndMeta = () => {
     options.assertWriteAllowed?.();
     const current = store.captureOwnerStamp();
     if (current.dataOwnerId !== owner.dataOwnerId || current.ownerGeneration !== owner.ownerGeneration) {
@@ -1456,6 +1455,10 @@ async function retryBackgroundCheckout(
       || latest.baseRepo !== meta.baseRepo || latest.ownerStamp?.dataOwnerId !== meta.ownerStamp?.dataOwnerId) {
       throw new Error('Worktree generation changed before background checkout retry');
     }
+  };
+  const assertCurrent = () => {
+    signal?.throwIfAborted();
+    assertOwnerAndMeta();
   };
   return withWorktreeResourceLock(meta.path, async () => {
     const latest = readAfterWait(meta.sessionId, options);
@@ -1475,6 +1478,9 @@ async function retryBackgroundCheckout(
     const publish = (next: WorktreeMeta) => store.set(meta.sessionId, next, assertCurrent, {
       owner, expectedGeneration: generation, syncDb: false, assertWriteAllowed: assertCurrent,
     });
+    const rollbackTimeoutRetry = () => store.set(meta.sessionId, latest, assertOwnerAndMeta, {
+      owner, expectedGeneration: generation, syncDb: false, assertWriteAllowed: assertOwnerAndMeta,
+    });
     try {
       const checkoutFlag = checkoutTimeoutHookFlag(latest, failure);
       if (timeoutRecovery) {
@@ -1489,7 +1495,7 @@ async function retryBackgroundCheckout(
         ? revalidateCheckoutTimeout(latest, gitOptions, checkoutFlag)
         : restoreMissingLongPaths(latest, gitOptions, head => publish({ ...latest, longPathRecovery: { generation, head } })), signal);
       if (!restored) {
-        if (timeoutRetryMarked) await publish(latest);
+        if (timeoutRetryMarked) await rollbackTimeoutRetry();
         return false;
       }
       assertCurrent();
@@ -1505,7 +1511,7 @@ async function retryBackgroundCheckout(
         release = false;
         quarantineGitDirectory(meta.path);
         recordBackgroundCheckoutFailure(meta.sessionId, error);
-      } else if (timeoutRetryMarked) await publish(latest);
+      } else if (timeoutRetryMarked) await rollbackTimeoutRetry();
       throw error;
     } finally {
       if (release) await releaseWorktreeRuntimeLease(lease);
