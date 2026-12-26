@@ -46,7 +46,7 @@ it('keeps the Ainestra Cloud discovery preset when the server directory omits it
     name: 'Ainestra Cloud',
     docsUrl: 'https://docs.ainestracloud.com/clients/ide-sdk/',
     runtimes: {
-      'claude-code': { baseUrl, modelsUrl, wireProtocol: 'openai-chat', models: [] },
+      'claude-code': { baseUrl, modelsUrl, wireProtocol: 'openai-responses', models: [] },
       codex: { baseUrl, modelsUrl, wireProtocol: 'openai-responses', models: [] },
       pi: { baseUrl, modelsUrl, wireProtocol: 'openai-chat', models: [] },
     },
