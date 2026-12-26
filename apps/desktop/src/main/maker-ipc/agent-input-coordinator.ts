@@ -26,6 +26,7 @@ import {
 import { ASYNC_QUESTION_ANSWER, SUPERSEDE_ASYNC_QUESTIONS, AUTO_REVIEW_SOURCE_CONTENT, AUTO_REVIEW_USER_INTENT } from '@cindy/maker-core';
 import { getDeviceLinkInvokeContext } from '../device-link/invoke-context.js';
 import { assertSharedTaskQueueMutation } from './sharedTaskInput.js';
+import { isKnownOrcaWorkerSession } from './orcaManualInterrupt.js';
 import {
   acceptTaskActionRecoveryCopy,
   assertTaskActionCurrent,
@@ -1634,6 +1635,11 @@ export class AgentInputCoordinator {
       && !item.channelGuestInput
       && item.sourcePlugin?.relay?.sender?.isOwner !== false
       && !(item.sourcePlugin?.pluginId && readPeerSource(item.sourcePlugin.pluginId));
+  }
+
+  hasQueuedWorkerUserInput(sessionId: string): boolean {
+    return isKnownOrcaWorkerSession(sessionId)
+      && !!this.states.get(sessionId)?.pendingQueue.some(item => this.inputHasOwnerAuthor(item, false));
   }
 
   isActiveInputOwnerAuthored(sessionId: string, vendorGeneration?: number): boolean {
@@ -7983,7 +7989,7 @@ export class AgentInputCoordinator {
         } else {
           this.notifyRejectedUserTurn(sessionId, head);
         }
-        this.recoverOrcaReportPreparation(sessionId, latest, head, err);
+        if (!active.stoppedByUser) this.recoverOrcaReportPreparation(sessionId, latest, head, err);
         this.emit(sessionId);
         if (
           !stopRequested &&
@@ -8367,7 +8373,7 @@ export class AgentInputCoordinator {
         this.notifyRejectedUserTurn(sessionId, item);
       }
       if (noAutomaticReplay && item.orcaReportDelivery) item.orcaReportDelivery.recoveryBlocked = true;
-      else if (!cancelledByUserBoundary) this.recoverOrcaReportPreparation(sessionId, latest, item, result);
+      else if (!cancelledByUserBoundary && !active.stoppedByUser) this.recoverOrcaReportPreparation(sessionId, latest, item, result);
       if (!stopRequested && !latest.autoResumePending
         && startupAdmission && !scheduledQuotaAdmission) {
         const signals = { reason: BOT_SUBSCRIPTION_STARTUP_ADMISSION_REASON };
