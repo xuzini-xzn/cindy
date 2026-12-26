@@ -33,6 +33,7 @@ import {
 } from '../sessionAgentSwitchHandler.js';
 import { createSharedTaskSettingGuard } from '../sharedTaskSetting.js';
 import {
+  clearOwnerScopedSessionRuntimeSelection,
   clearSessionRuntimeControlState,
   getPendingSessionRuntimeMutation,
   getSessionRuntimeControlSnapshot,
@@ -314,12 +315,12 @@ describe('Pi model changes under the session lock', () => {
 describe('remembering a local model', () => {
   it.each([
     ...(['explicit', 'model-group', 'fallback'] as const).flatMap(reason =>
-      (['tracker', 'native', 'late-native'] as const).map(busy => ({ reason, busy, axis: undefined as 'effort' | 'fast' | undefined, productionCallback: false }))),
+      (['tracker', 'native', 'late-native'] as const).map(busy => ({ reason, busy, axis: undefined as 'effort' | 'fast' | undefined, productionCallback: false, coldAxis: false }))),
     ...(['explicit', 'model-group'] as const).flatMap(reason =>
-      (['effort', 'fast'] as const).map(axis => ({ reason, busy: 'tracker' as const, axis, productionCallback: false }))),
-    ...(['explicit', 'model-group'] as const).map(reason => ({ reason, busy: 'tracker' as const, axis: undefined, productionCallback: true })),
+      (['effort', 'fast'] as const).flatMap(axis => [false, true].map(coldAxis => ({ reason, busy: 'tracker' as const, axis, productionCallback: false, coldAxis })))),
+    ...(['explicit', 'model-group'] as const).map(reason => ({ reason, busy: 'tracker' as const, axis: undefined, productionCallback: true, coldAxis: false })),
   ])(
-    'restores a busy Codex tool choice only when explicit ($reason, $busy, $axis, callback=$productionCallback)', async ({ reason, busy, axis, productionCallback }) => {
+    'restores a busy Codex tool choice only when explicit ($reason, $busy, $axis, callback=$productionCallback, cold-axis=$coldAxis)', async ({ reason, busy, axis, productionCallback, coldAxis }) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-pending-restart-'));
     const file = path.join(directory, 'sessions.db');
     let sqlite = new Database(file);
@@ -327,7 +328,7 @@ describe('remembering a local model', () => {
     sqlite.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT, pending_model_choice TEXT, scheduled_model_baseline TEXT); INSERT INTO sessions (id, status) VALUES ('pi-pool-window', 'active')");
     const store = createSessionModelChoiceStore(() => ({ drizzle: drizzle(sqlite, { schema: databaseSchema }) }));
     const choices = { ...store, scopeKey: () => 'fixture-owner', land: store.commit };
-    if (reason === 'model-group' || productionCallback) {
+    if (reason === 'model-group' || productionCallback || coldAxis) {
       const owner = vi.spyOn(ownerContext, 'activeDataOwnerId').mockReturnValue('fixture-owner');
       const ownerPath = vi.spyOn(ownerContext, 'ownerScopedPath').mockImplementation((...parts) => path.join(directory, ...parts));
       onTestFinished(() => { owner.mockRestore(); ownerPath.mockRestore(); });
@@ -406,6 +407,13 @@ describe('remembering a local model', () => {
       })).toBe(true);
     }
     if (axis) {
+      if (coldAxis) {
+        sqlite.close();
+        sqlite = new Database(file);
+        clearSessionRuntimeControlState(id);
+        f.pendingSwitches.forget(id);
+        expect(f.pendingSwitches.get(id)).toBeUndefined();
+      }
       const axisPorts = {
         maker: { getSession: () => undefined },
         agentSwitchPending: f.pendingSwitches,
@@ -434,7 +442,7 @@ describe('remembering a local model', () => {
       };
       if (axis === 'effort') await createSetSessionEffort(axisPorts as never)(id, 'low', true);
       else await createSetSessionFastMode(axisPorts as never)(id, true);
-      expect(f.pendingSwitches.get(id)).toMatchObject(axis === 'effort' ? { effort: 'low' } : { fastMode: true });
+      if (!coldAxis) expect(f.pendingSwitches.get(id)).toMatchObject(axis === 'effort' ? { effort: 'low' } : { fastMode: true });
       if (axis === 'effort') expect(axisPorts.rememberTaskEffort).toHaveBeenCalledExactlyOnceWith(id, 'low');
       if (axis === 'effort' && reason === 'model-group') expect(peekModelGroupSessionBinding(id)?.taskEffortLevel).toBe('low');
     }
@@ -448,10 +456,6 @@ describe('remembering a local model', () => {
       expect(saved).toBeNull();
       expect(f.pendingSwitches.get(id)).toBeUndefined();
     } else {
-      expect(saved).toMatchObject({ choice: { kind: 'manual', intent: {
-        targetAgentKind: 'codex', targetAgentDeviceId: null, model, providerId: 'codex-target', runtimeSource: 'agent',
-        effort: axis === 'effort' ? 'low' : 'high', fastMode: axis === 'fast',
-      } } });
       expect(f.pendingSwitches.get(id)).toMatchObject({ model, providerId: 'codex-target', runtimeSource: 'agent' });
       if (reason === 'model-group') expect(f.pendingSwitches.get(id)?.modelGroupPickedKey).toBe(pickedKey);
       options.busy = false;
@@ -461,6 +465,10 @@ describe('remembering a local model', () => {
       expect(f.pendingSwitches.get(id)).toBeUndefined();
       expect(f.row).toMatchObject({ model, providerId: 'codex-target', sdkSessionId: 'native-history' });
       if (axis) expect(f.row).toMatchObject({ effort: axis === 'effort' ? 'low' : 'high', fastMode: axis === 'fast' });
+      expect(saved).toMatchObject({ choice: { kind: 'manual', intent: {
+        targetAgentKind: 'codex', targetAgentDeviceId: null, model, providerId: 'codex-target', runtimeSource: 'agent',
+        effort: axis === 'effort' ? 'low' : 'high', fastMode: axis === 'fast',
+      } } });
       expect((await f.choices.read(id))?.choice.kind).toBe('applied');
       if (reason === 'model-group') expect((await f.choices.read(id))?.choice).toMatchObject({
         binding: { selection: { type: 'route', id: 'fixture-route' }, pickedKey,
@@ -471,6 +479,32 @@ describe('remembering a local model', () => {
       }
     }
   });
+
+  it.each((['effort', 'fast'] as const).flatMap(axis =>
+    (['owner-change', 'read-failure'] as const).map(failure => ({ axis, failure }))))(
+    'does not edit axes when pending-choice restore fails ($axis, $failure)', async ({ axis, failure }) => {
+      const f = await selectPoolModel('hot', 'local');
+      const restore = vi.fn(async (_sessionId: string) => {
+        if (failure === 'owner-change') clearOwnerScopedSessionRuntimeSelection();
+        else throw new Error('fixture choice read failed');
+      });
+      const persistSessionFields = vi.fn();
+      const stagePendingUserRuntimeAxis = vi.fn();
+      const rememberTaskEffort = vi.fn();
+      const ports = {
+        agentSwitchPending: { ...f.pendingSwitches, restore }, persistSessionFields, stagePendingUserRuntimeAxis, rememberTaskEffort,
+        assertReviewSettingsUnlocked: vi.fn(), broadcastSessionRuntimeProjection: vi.fn(async () => {}),
+        captureSharedTaskSettingGuard: () => createSharedTaskSettingGuard(undefined, f.row.id, { admitted: false }),
+      };
+      const result = axis === 'effort'
+        ? createSetSessionEffort(ports as never)(f.row.id, 'low', true)
+        : createSetSessionFastMode(ports as never)(f.row.id, true);
+      await expect(result).rejects.toThrow(failure === 'owner-change' ? '[PRECONDITION_FAILED]' : 'fixture choice read failed');
+      expect(restore).toHaveBeenCalledExactlyOnceWith(f.row.id);
+      expect(persistSessionFields).not.toHaveBeenCalled();
+      expect(stagePendingUserRuntimeAxis).not.toHaveBeenCalled();
+      expect(rememberTaskEffort).not.toHaveBeenCalled();
+    });
 
   it.each(['explicit', 'fallback'] as const)('remembers a same-provider Claude model only for an applied tool choice (%s)', async reason => {
     const f = await selectPoolModel('hot', 'local');

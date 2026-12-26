@@ -335,6 +335,9 @@ export function createSetSessionEffort(ports: {
           'deleted task cannot change runtime effort',
         );
       }
+      assertOwnerCurrent();
+      await agentSwitchPending.restore?.(sessionId);
+      assertOwnerCurrent();
       const userIntent = agentSwitchPending.get(sessionId);
       const resetRouteEffort = taskChoice && effort === '';
       if (userIntent?.rememberAgentSelection || isUserPendingAgentSwitchIntent(userIntent)) {
@@ -561,6 +564,9 @@ export function createSetSessionFastMode(ports: {
           'deleted task cannot change runtime Fast mode',
         );
       }
+      assertOwnerCurrent();
+      await agentSwitchPending.restore?.(sessionId);
+      assertOwnerCurrent();
       const userIntent = agentSwitchPending.get(sessionId);
       const isFastAllowed = (target: { providerId?: string | null; agentDeviceId?: string | null }) =>
         !!target.agentDeviceId || createSubscriptionFastPolicy(sessionId, () => target.providerId).isAllowed();
