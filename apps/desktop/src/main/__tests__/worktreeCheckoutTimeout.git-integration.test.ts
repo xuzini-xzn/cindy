@@ -43,6 +43,7 @@ beforeEach(async () => {
   repo = path.join(state.root, 'repo');
   await fs.mkdir(repo);
   await git(repo, 'init', '-b', 'main');
+  await fs.mkdir(path.join(repo, '.git', 'hooks'), { recursive: true });
   await git(repo, 'config', 'user.name', 'Fixture');
   await git(repo, 'config', 'user.email', 'fixture@example.invalid');
   await fs.writeFile(path.join(repo, 'file.txt'), 'contents\n');
@@ -183,6 +184,51 @@ it.each([false, true])('publishes a complete clean index after successful backgr
   expect(state.registry.get(sessionId)).not.toHaveProperty('backgroundCheckoutPending');
 });
 
+it.each([0, 7])('replays post-index-change on the published index and preserves native hook exit %s', async exitCode => {
+  const control = path.join(state.root, 'control');
+  await git(repo, 'worktree', 'add', '--no-checkout', '-b', 'control', control, 'HEAD');
+  await fs.writeFile(path.join(repo, '.git', 'hooks', 'post-index-change'), [
+    '#!/bin/sh', 'marker=$(git rev-parse --git-path index-notification) || exit 1',
+    'tracked=$(git ls-files --error-unmatch file.txt) || exit 1',
+    'printf "%s %s %s %s\\n" "$1" "$2" "${GIT_INDEX_FILE:-live}" "$tracked" >> "$marker"',
+    `exit ${exitCode}`,
+  ].join('\n') + '\n', { mode: 0o755 });
+  await git(control, 'checkout', '--progress', '--no-recurse-submodules', '--force', 'HEAD');
+  const notification = async (cwd: string) => fs.readFile((await git(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index-notification')).stdout.trim(), 'utf8');
+  const native = await notification(control);
+  expect(native).toBe('1 0 live file.txt\n');
+  const result = await createWorktree({ sessionId, baseRepo: repo, name: 'index-hook', sourceBranch: 'main' });
+  expect(result.ok).toBe(true);
+  await awaitBackgroundCheckout(sessionId);
+  await ensureBackgroundCheckoutReady(sessionId);
+  expect(await notification(state.registry.get(sessionId)!.path)).toBe(native);
+});
+
+it.each(['timedOut', 'aborted', 'cleanupUnconfirmed'] as const)('does not ignore post-index-change %s failures', async failureKind => {
+  const acquire = leases.acquireWorktreeRuntimeLease;
+  const held: leases.WorktreeRuntimeLease[] = [];
+  vi.spyOn(leases, 'acquireWorktreeRuntimeLease').mockImplementation(async (...args) => {
+    const lease = await acquire(...args);
+    if (lease) held.push(lease);
+    return lease;
+  });
+  const run = commands.gitExec;
+  vi.spyOn(commands, 'gitExec').mockImplementation(async (args, cwd, options) => {
+    if (args.includes('post-index-change')) throw new commands.GitExecError({
+      args, exitCode: 1, stdout: '', stderr: '', [failureKind]: true,
+    });
+    return run(args, cwd, options);
+  });
+  try {
+    expect((await createWorktree({ sessionId, baseRepo: repo, name: 'index-hook-failure', sourceBranch: 'main' })).ok).toBe(true);
+    await awaitBackgroundCheckout(sessionId);
+    await expect(ensureBackgroundCheckoutReady(sessionId)).rejects.toMatchObject({ [failureKind]: true });
+    expect(state.registry.get(sessionId)?.backgroundCheckoutPending).toBe(true);
+  } finally {
+    for (const lease of held) await leases.releaseWorktreeRuntimeLease(lease);
+  }
+});
+
 it('keeps a timeout pending when the post-checkout hook fails and recovers when it is repaired', async () => {
   const tree = await cleanPendingTree();
   recordBackgroundCheckoutFailure(sessionId, new commands.GitExecError({ args: ['checkout'], exitCode: null, stdout: '', stderr: '', timedOut: true }));
@@ -287,4 +333,22 @@ it.each(['owner', 'generation'])('keeps the retry marker if %s changes during ca
   await expect(ensureBackgroundCheckoutReady(sessionId, controller.signal)).rejects.toThrow();
   expect(state.registry.get(sessionId)?.checkoutTimeoutRecovery?.retryBlocked).toBe(true);
   if (changed === 'generation') expect(state.registry.get(sessionId)?.generation).toBe('replacement');
+});
+
+it('rolls back retryBlocked after cancellation so a later retry still recovers', async () => {
+  const tree = await cleanPendingTree();
+  const head = (await git(tree, 'rev-parse', 'HEAD')).stdout.trim();
+  state.registry.set(sessionId, { ...state.registry.get(sessionId)!, checkoutTimeoutRecovery: { generation: 'first', head, checkoutFlag: '1' } });
+  const controller = new AbortController();
+  const setMeta = store.set;
+  vi.spyOn(store, 'set').mockImplementationOnce(async (id, meta, guard, options) => {
+    await setMeta(id, meta, guard, options);
+    controller.abort(new Error('user-stopped'));
+  });
+  await expect(ensureBackgroundCheckoutReady(sessionId, controller.signal)).rejects.toThrow('user-stopped');
+  expect(state.registry.get(sessionId)?.checkoutTimeoutRecovery?.retryBlocked).toBeUndefined();
+  expect(state.registry.get(sessionId)?.backgroundCheckoutPending).toBe(true);
+  await ensureBackgroundCheckoutReady(sessionId);
+  expect(state.registry.get(sessionId)).not.toHaveProperty('backgroundCheckoutPending');
+  expect(state.registry.get(sessionId)).not.toHaveProperty('checkoutTimeoutRecovery');
 });

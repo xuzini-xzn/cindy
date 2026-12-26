@@ -754,6 +754,14 @@ async function checkoutRemainingPaths(
     const { stdout } = await gitExec(['rev-parse', '--verify', 'HEAD'], worktreePath, options);
     const head = stdout.trim();
     const checkoutFlag = backgroundCheckout && precheckedPaths.length === 0 ? '1' : '0';
+    if (backgroundCheckout && precheckedPaths.length === 0) {
+      try {
+        await gitExec(['hook', 'run', '--ignore-missing', 'post-index-change', '--', '1', '0'], worktreePath, options);
+      } catch (error) {
+        if (!(error instanceof GitExecError) || error.exitCode === null || error.timedOut || error.aborted || error.cleanupUnconfirmed) throw error;
+        log.warn('[worktree] post-index-change hook exited unsuccessfully:', error.exitCode);
+      }
+    }
     await gitExec(['hook', 'run', '--ignore-missing', 'post-checkout', '--', head, head, checkoutFlag], worktreePath, options);
   }
 }
@@ -1444,7 +1452,7 @@ async function retryBackgroundCheckout(
 ): Promise<boolean> {
   const owner = store.captureOwnerStamp();
   if (meta.ownerStamp && meta.ownerStamp.dataOwnerId !== owner.dataOwnerId) return false;
-  const assertOwnership = () => {
+  const assertOwnerAndMeta = () => {
     options.assertWriteAllowed?.();
     const current = store.captureOwnerStamp();
     if (current.dataOwnerId !== owner.dataOwnerId || current.ownerGeneration !== owner.ownerGeneration) {
@@ -1458,7 +1466,7 @@ async function retryBackgroundCheckout(
   };
   const assertCurrent = () => {
     signal?.throwIfAborted();
-    assertOwnership();
+    assertOwnerAndMeta();
   };
   return withWorktreeResourceLock(meta.path, async () => {
     const latest = readAfterWait(meta.sessionId, options);
@@ -1475,8 +1483,11 @@ async function retryBackgroundCheckout(
     if (!lease) return false;
     let release = true;
     let timeoutRetryMarked = false;
-    const publish = (next: WorktreeMeta, guard = assertCurrent) => store.set(meta.sessionId, next, guard, {
-      owner, expectedGeneration: generation, syncDb: false, assertWriteAllowed: guard,
+    const publish = (next: WorktreeMeta) => store.set(meta.sessionId, next, assertCurrent, {
+      owner, expectedGeneration: generation, syncDb: false, assertWriteAllowed: assertCurrent,
+    });
+    const rollbackTimeoutRetry = () => store.set(meta.sessionId, latest, assertOwnerAndMeta, {
+      owner, expectedGeneration: generation, syncDb: false, assertWriteAllowed: assertOwnerAndMeta,
     });
     try {
       const checkoutFlag = checkoutTimeoutHookFlag(latest, failure);
@@ -1492,7 +1503,7 @@ async function retryBackgroundCheckout(
         ? revalidateCheckoutTimeout(latest, gitOptions, checkoutFlag)
         : restoreMissingLongPaths(latest, gitOptions, head => publish({ ...latest, longPathRecovery: { generation, head } })), signal);
       if (!restored) {
-        if (timeoutRetryMarked) await publish(latest);
+        if (timeoutRetryMarked) await rollbackTimeoutRetry();
         return false;
       }
       assertCurrent();
@@ -1508,7 +1519,7 @@ async function retryBackgroundCheckout(
         release = false;
         quarantineGitDirectory(meta.path);
         recordBackgroundCheckoutFailure(meta.sessionId, error);
-      } else if (timeoutRetryMarked) await publish(latest, assertOwnership);
+      } else if (timeoutRetryMarked) await rollbackTimeoutRetry();
       throw error;
     } finally {
       if (release) await releaseWorktreeRuntimeLease(lease);
